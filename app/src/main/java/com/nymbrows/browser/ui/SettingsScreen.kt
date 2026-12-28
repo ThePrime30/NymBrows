@@ -544,7 +544,7 @@ private fun GradientSlider(label: String, v: Float, range: ClosedFloatingPointRa
 }
 
 private const val INSTAGRAM_URL = "https://www.instagram.com/_vexo69/"
-private const val TELEGRAM_URL = "https://t.me/+bIfZ6ErS90UwZjhl"
+private const val TELEGRAM_URL = "https://t.me/NymBrows"
 private val TELEGRAM_APPS = listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.telegram.plus",
     "org.thunderdog.challegram", "tw.nekomimi.nekogram", "org.telegram.messenger.beta")
 
