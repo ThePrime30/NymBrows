@@ -164,6 +164,9 @@ class Settings(context: Context) {
     private val _pureBlackUi = Pref("pure_black_ui", false)
     /** Pure black browser UI: dark theme with #000 surfaces, whatever the theme setting. */
     var pureBlackUi: Boolean get() = _pureBlackUi.get(); set(v) = _pureBlackUi.set(v)
+    private val _fsRotate = Pref("fullscreen_auto_rotate", true)
+    /** Page fullscreen: landscape videos turn the screen to landscape (portrait videos keep portrait). */
+    var autoRotateFullscreen: Boolean get() = _fsRotate.get(); set(v) = _fsRotate.set(v)
     private val _homeMark = Pref("home_mark", true)
     /** Show the "N" logo mark on the home page (the NymBrows wordmark has its own switch). */
     var showHomeMark: Boolean get() = _homeMark.get(); set(v) = _homeMark.set(v)

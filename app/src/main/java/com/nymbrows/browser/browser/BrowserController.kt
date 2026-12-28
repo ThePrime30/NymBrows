@@ -1486,7 +1486,9 @@ class BrowserController(val activity: MainActivity) {
             customView = view
             customViewCallback = callback
             barsVisible = true
+            // Immersive (bars come back with a swipe and hide again) for the whole fullscreen session.
             activity.setFullscreen(true)
+            fullscreenOrientation(tab)
             if (pendingPip) { pendingPip = false; main.postDelayed({ activity.enterPip() }, 300) }
         }
 
@@ -1563,10 +1565,44 @@ class BrowserController(val activity: MainActivity) {
         }
     }
 
+    /** Orientation before page fullscreen started (restored when it ends); null = not changed by us. */
+    private var orientationBeforeFs: Int? = null
+
+    /**
+     * Page fullscreen (any site, YouTube included): a video wider than tall turns the screen to landscape
+     * (either way, following the sensor); portrait videos and Shorts keep the current orientation.
+     * The video's size may not be known at once, so it is checked again shortly after.
+     */
+    private fun fullscreenOrientation(tab: BrowserTab) {
+        if (!settings.autoRotateFullscreen || pendingPip) return
+        val wv = tab.webView ?: return
+        val js = "(function(){try{var e=document.fullscreenElement||document.webkitFullscreenElement;var v=null;" +
+            "if(e){v=e.tagName==='VIDEO'?e:e.querySelector('video');}" +
+            "if(!v||!v.videoWidth){var b=0;document.querySelectorAll('video').forEach(function(x){var r=x.getBoundingClientRect();var a=r.width*r.height*(x.paused?1:2);if(x.videoWidth&&a>b){b=a;v=x;}});}" +
+            "return v&&v.videoWidth?v.videoWidth+'x'+v.videoHeight:'';}catch(x){return '';}})()"
+        var tries = 0
+        fun check() {
+            if (customView == null || tab.webView !== wv) return
+            wv.evaluateJavascript(js) { r ->
+                val m = Regex("(\\d+)x(\\d+)").find(r ?: "")
+                if (m == null) { if (++tries < 5) main.postDelayed({ check() }, 400L * tries); return@evaluateJavascript }
+                val w = m.groupValues[1].toInt(); val h = m.groupValues[2].toInt()
+                if (customView == null || w <= 0 || h <= 0) return@evaluateJavascript
+                if (w > h * 1.05f) {
+                    if (orientationBeforeFs == null) orientationBeforeFs = activity.requestedOrientation
+                    activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+            }
+        }
+        check()
+    }
+
     fun exitFullscreen() {
         customView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
+        orientationBeforeFs?.let { activity.requestedOrientation = it }
+        orientationBeforeFs = null
         activity.setFullscreen(false)
     }
 

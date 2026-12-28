@@ -2,6 +2,14 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
+## [1.5.4] - 2026-12-29 (versionCode 10)
+### Fixed
+- Fullscreen videos (YouTube and every other site) turn to landscape when the video is wider than tall; portrait
+  videos and Shorts stay portrait. The system bars stay hidden (swipe to show them briefly) and the previous
+  orientation and bars come back when fullscreen ends.
+### Added
+- Settings › Customization › Auto-rotate fullscreen video (on by default).
+
 ## [1.5.3] - 2026-12-29 (versionCode 9)
 ### Fixed
 - Instagram / Facebook reels: Download, Save to Playlist, Float and Fullscreen now use the video that is on screen.

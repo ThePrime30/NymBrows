@@ -144,6 +144,7 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
                 }
                 SwitchRow("Pure black browser UI", "Dark theme with black bars, menus and home page", s.pureBlackUi) { s.pureBlackUi = it }
                 SwitchRow("Hide N logo on home page", "Only the logo mark; the NymBrows name stays", !s.showHomeMark) { s.showHomeMark = !it }
+                SwitchRow("Auto-rotate fullscreen video", "Wide videos turn to landscape in fullscreen; portrait videos and Shorts stay portrait", s.autoRotateFullscreen) { s.autoRotateFullscreen = it }
                 SwitchRow("Floating video pill", "Playlist · Download · Float · Fullscreen while a video plays. Long-press it to move it", s.videoToolbar) { s.videoToolbar = it }
                 ClickRow("Reset video pill position", "Back to the default spot above the site's bottom bar") { s.resetVideoPill(); c.show("Video pill position reset") }
             }
