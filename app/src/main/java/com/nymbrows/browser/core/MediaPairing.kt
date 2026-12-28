@@ -72,4 +72,44 @@ object MediaPairing {
         val lastV = sniffed.lastOrNull { !isAudioOnly(it) && !isExcluded(it) } ?: return null
         return lastV to (a ?: sniffed.lastOrNull { isAudioOnly(it) && !isExcluded(it) })
     }
+
+    // ---- v1.5.3: Meta (Instagram / Facebook / Threads) CDN metadata from the efg tag
+
+    private val META_HOST = Regex("^https?://[^/]*(cdninstagram\\.com|fbcdn\\.net)/", RegexOption.IGNORE_CASE)
+
+    fun isMetaCdn(url: String): Boolean = META_HOST.containsMatchIn(url)
+
+    private fun efgField(url: String, key: String): String? {
+        val tag = efgTag(url); if (tag.isEmpty()) return null
+        val m = Regex("\"" + key + "\"\\s*:\\s*(\"([^\"]*)\"|(-?[0-9.]+))").find(tag) ?: return null
+        return m.groupValues[2].ifEmpty { m.groupValues[3] }.ifEmpty { null }
+    }
+
+    /** The asset a Meta DASH / progressive file belongs to (video and audio of one post share it). */
+    fun assetId(url: String): String? = efgField(url, "xpv_asset_id")?.takeIf { it != "0" && it != "null" }
+        ?: efgField(url, "video_id")?.takeIf { it != "0" && it != "null" }
+
+    /** Ids a URL can be matched by: xpv_asset_id and video_id. */
+    fun assetKeys(url: String): Set<String> = listOfNotNull(efgField(url, "xpv_asset_id"), efgField(url, "video_id"))
+        .filter { it != "0" && it != "null" }.toSet()
+
+    fun durationOf(url: String): Double? = efgField(url, "duration_s")?.toDoubleOrNull()?.takeIf { it > 0 }
+    fun bitrateOf(url: String): Long? = efgField(url, "bitrate")?.toDoubleOrNull()?.toLong()?.takeIf { it > 0 }
+
+    /** Codec named by Meta's vencode_tag ("vp9", "av1", "hevc", "h264"), or "". */
+    fun codecOf(url: String): String {
+        val t = (efgField(url, "vencode_tag") ?: "").lowercase()
+        return when {
+            t.isEmpty() -> ""
+            "vp9" in t -> "vp9"; "av1" in t -> "av1"; "hevc" in t || "h265" in t -> "hevc"
+            "audio" in t -> "aac"
+            else -> "h264"
+        }
+    }
+
+    /** The audio-only file of the same asset as [videoUrl] among [sniffed] (newest first), or null. */
+    fun audioForAsset(videoUrl: String, sniffed: List<String>): String? {
+        val keys = assetKeys(videoUrl); if (keys.isEmpty()) return null
+        return sniffed.lastOrNull { isAudioOnly(it) && !isExcluded(it) && assetKeys(it).any { k -> k in keys } }?.let { normalize(it) }
+    }
 }

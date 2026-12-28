@@ -212,6 +212,14 @@ class BrowserTab(val id: Long, val incognito: Boolean, var parentId: Long? = nul
     /** HLS master playlist url -> its qualities (filled lazily by the quality sheet). */
     val hlsVariants = mutableStateMapOf<String, List<com.nymbrows.browser.download.Hls.Variant>>()
     val hlsDuration = mutableStateMapOf<String, Double>()
+    /** v1.5.3: renditions the page described (DASH MPDs, Instagram video_versions); main thread only. */
+    val reps = ArrayList<com.nymbrows.browser.core.MediaRep>()
+
+    fun addReps(list: List<com.nymbrows.browser.core.MediaRep>) {
+        val have = reps.mapTo(HashSet()) { it.url }
+        list.forEach { if (have.add(it.url)) reps.add(it) }
+        if (reps.size > 600) reps.subList(0, reps.size - 600).clear()
+    }
 
     fun logBlock(url: String, tracker: Boolean) {
         blockLog.add(0, BlockEntry(url, tracker))

@@ -64,6 +64,10 @@ data class DlTask(
     val error: String? = null,
     val created: Long = System.currentTimeMillis(),
     val speed: Long = 0,
+    /** v1.5.3: folder picked with the system folder picker (SAF tree URI); null = Download/NymBrows. */
+    val treeUri: String? = null,
+    /** v1.5.3: saved to Files and also listed in the Playlist. */
+    val alsoPlaylist: Boolean = false,
 ) {
     val fraction: Float get() = when {
         segTotal > 0 -> segDone.toFloat() / segTotal
@@ -77,6 +81,7 @@ data class DlTask(
         .put("ua", ua ?: "").put("referer", referer ?: "").put("cookie", cookie ?: "").put("page", page ?: "")
         .put("state", state.name).put("done", done).put("total", total).put("segDone", segDone).put("segTotal", segTotal)
         .put("output", output ?: "").put("mime", mime).put("error", error ?: "").put("created", created)
+        .put("treeUri", treeUri ?: "").put("alsoPlaylist", alsoPlaylist)
 
     companion object {
         fun fromJson(o: JSONObject) = DlTask(
@@ -86,6 +91,7 @@ data class DlTask(
             runCatching { DlState.valueOf(o.optString("state")) }.getOrDefault(DlState.FAILED).let { if (it == DlState.RUNNING || it == DlState.QUEUED) DlState.PAUSED else it },
             o.optLong("done"), o.optLong("total", -1), o.optInt("segDone"), o.optInt("segTotal"),
             o.optString("output").ifBlank { null }, o.optString("mime", "video/mp4"), o.optString("error").ifBlank { null }, o.optLong("created"),
+            treeUri = o.optString("treeUri").ifBlank { null }, alsoPlaylist = o.optBoolean("alsoPlaylist"),
         )
     }
 }
@@ -214,47 +220,37 @@ object DownloadEngine {
         return b
     }
 
-    private fun http() = Net.get(app).newBuilder().readTimeout(40, java.util.concurrent.TimeUnit.SECONDS).build()
+    private const val BUF = 256 * 1024
+    private const val MIN_PART = 1L shl 20 // parts of at least 1 MB
+    @Volatile private var dlBase: okhttp3.OkHttpClient? = null
+    @Volatile private var dlClient: okhttp3.OkHttpClient? = null
+
+    /** One shared client for all media downloads: HTTP/2 + a pooled set of keep-alive connections. */
+    private fun http(): okhttp3.OkHttpClient {
+        val base = Net.get(app)
+        dlClient?.let { if (dlBase === base) return it }
+        return synchronized(this) {
+            dlClient?.takeIf { dlBase === base } ?: base.newBuilder()
+                .readTimeout(40, java.util.concurrent.TimeUnit.SECONDS)
+                .connectionPool(okhttp3.ConnectionPool(24, 5, java.util.concurrent.TimeUnit.MINUTES))
+                .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+                .cache(null)
+                .build().also { dlClient = it; dlBase = base }
+        }
+    }
 
     // ------------------------------------------------------------------ direct file
 
     private suspend fun runFile(t: DlTask) {
         val dir = workDir(t.id)
         val part = File(dir, "data.part")
-        val client = http()
-        var have = if (part.exists()) part.length() else 0L
-        val rb = req(t, t.url)
-        if (have > 0) rb.header("Range", "bytes=$have-")
-        client.newCall(rb.build()).execute().use { r ->
-            if (r.code == 416 && have > 0) { /* already complete */ }
-            else {
-                if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
-                val body = r.body ?: throw Exception("Empty response")
-                val append = r.code == 206 && have > 0
-                if (!append) have = 0
-                val len = body.contentLength()
-                val total = if (len > 0) len + have else -1
-                val mime = body.contentType()?.let { "${it.type}/${it.subtype}" }
-                update(t.id) { it.copy(total = total, done = have, mime = mime?.takeIf { m -> m.startsWith("video") || m.startsWith("audio") } ?: it.mime) }
-                FileOutputStream(part, append).use { out ->
-                    val input = body.byteStream()
-                    val buf = ByteArray(128 * 1024)
-                    var done = have
-                    var lastT = System.currentTimeMillis(); var lastB = done
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val n = input.read(buf); if (n < 0) break
-                        out.write(buf, 0, n); done += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastT >= 500) {
-                            val sp = (done - lastB) * 1000 / (now - lastT)
-                            val d = done
-                            update(t.id) { it.copy(done = d, speed = sp) }
-                            lastT = now; lastB = done
-                        }
-                    }
-                }
-            }
+        val state = File(dir, "segs.json")
+        val legacy = part.exists() && part.length() > 0 && !state.exists()
+        if (legacy) singleConnection(t, part) // a v1.5.2 partial file: continue it as it was
+        else {
+            val total = if (state.exists()) -2L else probeRanges(t)
+            if (total == -1L) singleConnection(t, part)
+            else if (!segmented(t, part, state, total)) singleConnection(t, part, fresh = true)
         }
         // Split streams (Instagram / Facebook DASH): fetch the audio-only file and mux both into one MP4.
         val audioUrl = t.audioUrl?.takeIf { it.startsWith("http") && it != t.url }
@@ -265,12 +261,12 @@ object DownloadEngine {
             val arb = req(t, audioUrl)
             if (aHave > 0) arb.header("Range", "bytes=$aHave-")
             val audioOk = runCatching {
-                client.newCall(arb.build()).execute().use { r ->
+                http().newCall(arb.build()).execute().use { r ->
                     if (r.code == 416 && aHave > 0) return@use
                     if (!r.isSuccessful) throw Exception("Audio HTTP ${r.code}")
                     val append = r.code == 206 && aHave > 0
                     if (!append) aHave = 0
-                    FileOutputStream(aPart, append).use { out -> r.body!!.byteStream().copyTo(out, 128 * 1024) }
+                    FileOutputStream(aPart, append).use { out -> r.body!!.byteStream().copyTo(out, BUF) }
                 }
                 true
             }.getOrElse { e -> if (e is kotlinx.coroutines.CancellationException) throw e; false }
@@ -293,6 +289,153 @@ object DownloadEngine {
         }
         val cur = get(t.id) ?: t
         finish(cur, part, cur.fileName)
+    }
+
+    /** Total size when the server serves byte ranges (206 with a Content-Range total), else -1. */
+    private fun probeRanges(t: DlTask): Long = runCatching {
+        http().newCall(req(t, t.url).header("Range", "bytes=0-0").build()).execute().use { r ->
+            if (r.code != 206) return@use -1L
+            r.header("Content-Range")?.substringAfterLast('/')?.trim()?.toLongOrNull()?.takeIf { it > 0 } ?: -1L
+        }
+    }.getOrDefault(-1L)
+
+    private class Seg(val start: Long, val end: Long, @Volatile var done: Long) { val left get() = end - start + 1 - done }
+    private class ParallelRefused(code: Int) : Exception("HTTP $code")
+
+    /**
+     * Multi-connection download (v1.5.3): the file is split by HTTP Range into up to
+     * Settings.fileConnections parts that download in parallel straight into one pre-sized file
+     * (positional FileChannel writes, 256 KB buffers). Progress of every part is kept in segs.json, so
+     * pause / resume continue each part. Returns false when the server refuses parallel requests
+     * (429 / 403 / no 206): the caller then downloads with a single connection.
+     */
+    private suspend fun segmented(t: DlTask, part: File, state: File, probed: Long): Boolean {
+        val segs = ArrayList<Seg>()
+        var total = probed
+        if (probed == -2L) runCatching {
+            val o = JSONObject(state.readText()); total = o.getLong("total")
+            val a = o.getJSONArray("segs")
+            for (i in 0 until a.length()) a.getJSONArray(i).let { segs.add(Seg(it.getLong(0), it.getLong(1), it.getLong(2))) }
+        }
+        if (total <= 0 || segs.isEmpty()) {
+            total = if (total > 0) total else probeRanges(t)
+            if (total <= 0) return false
+            val conns = NymApp.get(app).settings.fileConnections.coerceIn(1, 16)
+            val n = (total / MIN_PART).coerceIn(1, conns.toLong()).toInt()
+            val size = total / n
+            segs.clear()
+            for (i in 0 until n) segs.add(Seg(i * size, if (i == n - 1) total - 1 else (i + 1) * size - 1, 0))
+            part.delete()
+        }
+        val raf = java.io.RandomAccessFile(part, "rw")
+        if (raf.length() != total) raf.setLength(total)
+        val ch = raf.channel
+        val have = AtomicLong(segs.sumOf { it.done })
+        fun save() = runCatching {
+            val a = JSONArray(); segs.forEach { s -> a.put(JSONArray().put(s.start).put(s.end).put(s.done)) }
+            val tmp = File(state.parentFile, "segs.tmp"); tmp.writeText(JSONObject().put("total", total).put("segs", a).toString()); tmp.renameTo(state)
+        }
+        save()
+        val mime0 = AtomicLong(0)
+        var refused = false
+        try {
+            kotlinx.coroutines.coroutineScope {
+                val ticker = launch {
+                    var lastT = System.currentTimeMillis(); var lastB = have.get(); var saved = lastT
+                    while (isActive) {
+                        kotlinx.coroutines.delay(250)
+                        val now = System.currentTimeMillis(); val b = have.get()
+                        val sp = (b - lastB) * 1000 / (now - lastT).coerceAtLeast(1)
+                        lastT = now; lastB = b
+                        update(t.id) { it.copy(total = total, done = b, speed = sp) }
+                        if (now - saved > 2000) { saved = now; save() }
+                    }
+                }
+                segs.filter { it.left > 0 }.map { s ->
+                    async(Dispatchers.IO) {
+                        var attempt = 0
+                        while (s.left > 0) {
+                            coroutineContext.ensureActive()
+                            try {
+                                val from = s.start + s.done
+                                http().newCall(req(t, t.url).header("Range", "bytes=$from-${s.end}").build()).execute().use { r ->
+                                    if (r.code == 429 || r.code == 403 || r.code == 200) throw ParallelRefused(r.code)
+                                    if (r.code != 206) throw Exception("HTTP ${r.code}")
+                                    if (mime0.compareAndSet(0, 1)) r.body?.contentType()?.let { ct ->
+                                        val m = "${ct.type}/${ct.subtype}"
+                                        if (m.startsWith("video") || m.startsWith("audio")) update(t.id) { it.copy(mime = m) }
+                                    }
+                                    val src = r.body!!.byteStream()
+                                    val buf = ByteArray(BUF)
+                                    var pos = from
+                                    while (s.left > 0) {
+                                        coroutineContext.ensureActive()
+                                        val want = minOf(buf.size.toLong(), s.left).toInt()
+                                        val n = src.read(buf, 0, want); if (n < 0) break
+                                        val bb = java.nio.ByteBuffer.wrap(buf, 0, n)
+                                        while (bb.hasRemaining()) pos += ch.write(bb, pos)
+                                        s.done += n; have.addAndGet(n.toLong())
+                                    }
+                                }
+                                if (s.left > 0 && ++attempt >= 5) throw Exception("Connection closed early")
+                            } catch (e: ParallelRefused) { throw e
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e
+                            } catch (e: Exception) {
+                                if (++attempt >= 5) throw e
+                                kotlinx.coroutines.delay(700L * attempt)
+                            }
+                        }
+                    }
+                }.awaitAll()
+                ticker.cancel()
+            }
+        } catch (e: ParallelRefused) {
+            refused = true
+        } finally {
+            if (!refused) save()
+            runCatching { ch.force(false) }; runCatching { ch.close() }; runCatching { raf.close() }
+        }
+        if (refused) { state.delete(); part.delete(); return false }
+        update(t.id) { it.copy(total = total, done = total) }
+        state.delete()
+        return true
+    }
+
+    /** One connection; resumes with a Range request when the server allows it. */
+    private suspend fun singleConnection(t: DlTask, part: File, fresh: Boolean = false) {
+        if (fresh) part.delete()
+        var have = if (part.exists()) part.length() else 0L
+        val rb = req(t, t.url)
+        if (have > 0) rb.header("Range", "bytes=$have-")
+        http().newCall(rb.build()).execute().use { r ->
+            if (r.code == 416 && have > 0) return
+            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
+            val body = r.body ?: throw Exception("Empty response")
+            val append = r.code == 206 && have > 0
+            if (!append) have = 0
+            val len = body.contentLength()
+            val total = if (len > 0) len + have else -1
+            val mime = body.contentType()?.let { "${it.type}/${it.subtype}" }
+            update(t.id) { it.copy(total = total, done = have, mime = mime?.takeIf { m -> m.startsWith("video") || m.startsWith("audio") } ?: it.mime) }
+            FileOutputStream(part, append).use { out ->
+                val input = body.byteStream()
+                val buf = ByteArray(BUF)
+                var done = have
+                var lastT = System.currentTimeMillis(); var lastB = done
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val n = input.read(buf); if (n < 0) break
+                    out.write(buf, 0, n); done += n
+                    val now = System.currentTimeMillis()
+                    if (now - lastT >= 250) {
+                        val sp = (done - lastB) * 1000 / (now - lastT)
+                        val d = done
+                        update(t.id) { it.copy(done = d, speed = sp) }
+                        lastT = now; lastB = done
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ HLS
@@ -321,11 +464,11 @@ object DownloadEngine {
         val bytes = AtomicLong(0)
         val vDir = File(dir, "v").apply { mkdirs() }
         val aDir = File(dir, "a").apply { mkdirs() }
-        val par = NymApp.get(app).settings.hlsParallel.coerceIn(1, 8)
+        val par = NymApp.get(app).settings.hlsParallel.coerceIn(1, 16)
         var lastT = System.currentTimeMillis(); var lastB = 0L
         val tick = {
             val now = System.currentTimeMillis()
-            if (now - lastT >= 500) {
+            if (now - lastT >= 250) {
                 val b = bytes.get(); val sp = (b - lastB) * 1000 / (now - lastT).coerceAtLeast(1)
                 lastT = now; lastB = b
                 val sd = doneSegs.get()
@@ -413,14 +556,26 @@ object DownloadEngine {
             out = dst.path
             main.post { PlaylistStore.get(app).add(PlaylistEntry(System.nanoTime(), t.title.ifBlank { name }, dst.path, t.folder, t.page ?: t.url, System.currentTimeMillis())) }
         } else {
-            out = exportToDownloads(src, name, t.mime)
+            out = t.treeUri?.let { tree -> runCatching { exportToTree(src, name, t.mime, tree) }.getOrNull() } ?: exportToDownloads(src, name, t.mime)
             src.delete()
+            if (t.alsoPlaylist) main.post {
+                PlaylistStore.get(app).add(PlaylistEntry(System.nanoTime(), t.title.ifBlank { name }, out, t.folder, t.page ?: t.url, System.currentTimeMillis()))
+            }
         }
         workDir(t.id).deleteRecursively()
-        update(t.id, true) { it.copy(state = DlState.DONE, output = out, fileName = name, error = null, speed = 0, done = File(out).takeIf { f -> f.exists() }?.length() ?: it.done) }
+        update(t.id, true) { it.copy(state = DlState.DONE, output = out, fileName = name, error = null, speed = 0, done = if (out.startsWith("content:")) it.done.coerceAtLeast(it.total) else File(out).takeIf { f -> f.exists() }?.length() ?: it.done) }
     }
 
     private fun safeName(n: String) = n.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_").trim().take(120).ifBlank { "video.mp4" }
+
+    /** Writes into a folder the user picked with the system folder picker. */
+    private fun exportToTree(src: File, name: String, mime: String, tree: String): String {
+        val t = Uri.parse(tree)
+        val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(t, android.provider.DocumentsContract.getTreeDocumentId(t))
+        val doc = android.provider.DocumentsContract.createDocument(app.contentResolver, parent, mime, name) ?: throw Exception("Can't create the file in the chosen folder")
+        app.contentResolver.openOutputStream(doc)!!.use { o -> src.inputStream().use { it.copyTo(o, BUF) } }
+        return doc.toString()
+    }
 
     private fun exportToDownloads(src: File, name: String, mime: String): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

@@ -112,61 +112,7 @@ object Scripts14 {
         }catch(e){}})($dp);
     """.trimIndent()
 
-    /**
-     * Document-start watcher (all frames): tells the app when a large <video> starts / stops playing,
-     * remembers the last touch (for the element picker and long-press on videos) and reports when
-     * media metadata loads (so the media scan can run again).
-     */
-    /**
-     * Video watcher (document start, all frames). Reports the ACTIVE video: the one that is playing, visible
-     * and big enough. For MSE players (Instagram, Facebook) it also learns which stream URLs feed each
-     * <video>: fetch / XHR responses are tagged with their URL and SourceBuffer.appendBuffer maps them to the
-     * MediaSource behind the element's blob: URL (one video and one audio URL per player). All hooks are
-     * O(1) per call; there is no MutationObserver and no timer. Skipped on YouTube (never downloadable).
-     */
-    val VIDEO_WATCH = """
-        (function(){try{
-          if(window.__nymVW||!window.NymBridge)return;window.__nymVW=1;
-          var YT=/(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(location.hostname);
-          var cur=null,onVid=false,blobs=new Map(),tag=new WeakMap();
-          if(!YT){try{
-            var rab=Response.prototype.arrayBuffer;
-            Response.prototype.arrayBuffer=function(){var u=this.url;return rab.call(this).then(function(b){try{if(u&&b)tag.set(b,u);}catch(e){}return b;});};
-            var xs=XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.send=function(){try{if(!this.__nymT){this.__nymT=1;this.addEventListener('load',function(){try{
-              if(this.responseType==='arraybuffer'&&this.response)tag.set(this.response,this.responseURL);}catch(e){}});}}catch(e){}return xs.apply(this,arguments);};
-            var cou=URL.createObjectURL;
-            URL.createObjectURL=function(o){var r=cou.apply(this,arguments);try{if(window.MediaSource&&o instanceof MediaSource){blobs.set(r,o);if(blobs.size>40)blobs.delete(blobs.keys().next().value);}}catch(e){}return r;};
-            if(window.MediaSource){var asb=MediaSource.prototype.addSourceBuffer;
-              MediaSource.prototype.addSourceBuffer=function(mime){var sb=asb.apply(this,arguments);try{sb.__nymMs=this;sb.__nymK=/^audio/i.test(String(mime||''))?'a':'v';if(!this.__nymS)this.__nymS={v:'',a:''};}catch(e){}return sb;};}
-            if(window.SourceBuffer){var ab=SourceBuffer.prototype.appendBuffer;
-              SourceBuffer.prototype.appendBuffer=function(d){try{var ms=this.__nymMs;if(ms&&d){var u=tag.get(d.buffer||d)||tag.get(d);
-                if(u&&ms.__nymS&&ms.__nymS[this.__nymK]!==u){ms.__nymS[this.__nymK]=u;if(cur&&blobs.get(cur.currentSrc||cur.src)===ms)report(cur);}}}catch(e){}return ab.apply(this,arguments);};}
-          }catch(e){}}
-          function visible(v){try{var r=v.getBoundingClientRect();if(r.width<160||r.height<90)return false;
-            var vh=innerHeight||1,vw=innerWidth||1;var h=Math.min(r.bottom,vh)-Math.max(r.top,0),w=Math.min(r.right,vw)-Math.max(r.left,0);
-            return h>0&&w>0&&(h*w)>=0.4*Math.min(r.width*r.height,vw*vh);}catch(e){return false;}}
-          function info(v){var s=v.currentSrc||v.src||'';var list=[];try{v.querySelectorAll('source').forEach(function(x){if(x.src)list.push(x.src);});}catch(e){}
-            var st=null;try{var ms=blobs.get(s);st=ms&&ms.__nymS;}catch(e){}
-            return JSON.stringify({src:s,sources:list,time:v.currentTime||0,dur:isFinite(v.duration)?v.duration:0,w:v.videoWidth||0,h:v.videoHeight||0,
-              title:document.title||'',page:location.href,top:window===window.top,muted:!!v.muted,vurl:st?st.v:'',aurl:st?st.a:''});}
-          var rq=0;function report(v){if(rq)return;rq=setTimeout(function(){rq=0;try{if(cur===v)NymBridge.onVideoPlaying(info(v));}catch(x){}},250);}
-          document.addEventListener('playing',function(e){var v=e.target;if(!v||v.tagName!=='VIDEO'||!visible(v))return;cur=v;
-            try{NymBridge.onVideoPlaying(info(v));}catch(x){}},true);
-          function stopped(e){var v=e.target;if(v!==cur)return;setTimeout(function(){if(cur===v&&(v.paused||v.ended||!v.isConnected)){try{NymBridge.onVideoPaused();}catch(x){}}},1800);}
-          document.addEventListener('pause',stopped,true);document.addEventListener('ended',stopped,true);
-          document.addEventListener('emptied',stopped,true);
-          document.addEventListener('loadedmetadata',function(e){var v=e.target;if(v&&(v.tagName==='VIDEO'||v.tagName==='AUDIO')){try{NymBridge.onMediaElement();}catch(x){}}},true);
-          document.addEventListener('touchstart',function(e){try{var t=e.touches[0];window.__nymLT=e.target;window.__nymLX=t.clientX;window.__nymLY=t.clientY;
-              var v=false;var els=document.elementsFromPoint(t.clientX,t.clientY);for(var i=0;i<els.length&&i<12;i++){if(els[i].tagName==='VIDEO'){v=true;window.__nymLV=els[i];break;}}
-              if(v!==onVid){onVid=v;NymBridge.onTouchVideo(v);}}catch(x){}},{capture:true,passive:true});
-          function active(){var vs=[].slice.call(document.querySelectorAll('video'));
-            return vs.find(function(x){return !x.paused&&!x.ended&&visible(x);})||(cur&&cur.isConnected?cur:null)||vs.find(function(x){return !x.paused;})||vs.find(visible)||vs[0];}
-          window.__nymVideoState=function(){var v=active();return v?info(v):'null';};
-          window.__nymVideoPause=function(){try{document.querySelectorAll('video').forEach(function(v){v.pause();});}catch(e){}};
-          window.__nymLongVideo=function(){var v=window.__nymLV;return v?info(v):'null';};
-        }catch(e){}})();
-    """.trimIndent()
+    // v1.5.3: the video watcher moved to Scripts153.VIDEO_WATCH.
 
     /** Fingerprinting shield (document start, all frames). Adds per-session noise / generic values. */
     fun fingerprint(offHosts: Collection<String>) = """

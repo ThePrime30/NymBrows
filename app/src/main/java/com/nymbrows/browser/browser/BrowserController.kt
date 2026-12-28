@@ -78,6 +78,17 @@ import com.nymbrows.browser.download.DownloadEngine
 import com.nymbrows.browser.download.Hls
 import org.json.JSONArray
 import org.json.JSONObject
+import com.nymbrows.browser.core.DlOption
+import com.nymbrows.browser.core.MediaPairing
+import com.nymbrows.browser.core.MediaReps
+import com.nymbrows.browser.core.OfferBuilder
+import com.nymbrows.browser.core.ResolvedStream
+import com.nymbrows.browser.core.Scripts153
+import com.nymbrows.browser.core.StreamResolver
+import com.nymbrows.browser.core.VideoCandidate
+import com.nymbrows.browser.core.VideoPick
+import com.nymbrows.browser.download.DlOffer
+import com.nymbrows.browser.download.MediaSave
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -118,6 +129,8 @@ class BrowserController(val activity: MainActivity) {
     var selectionTr by mutableStateOf<SelectionTranslation?>(null)
     /** Quality sheet: null = closed, otherwise true when the choice saves to the Playlist. */
     var qualitySheetPlaylist by mutableStateOf<Boolean?>(null)
+    /** v1.5.3 download sheet for the video on screen (null = closed). */
+    var downloadOffer by mutableStateOf<com.nymbrows.browser.download.DlOffer?>(null)
     var pickerActive by mutableStateOf(false)
     /** Screen the UI should open (e.g. "DOWNLOADS" from the download notification). */
     var pendingScreen by mutableStateOf<String?>(null)
@@ -460,15 +473,19 @@ class BrowserController(val activity: MainActivity) {
             // Every injected script is wrapped in a guard so it never runs on sign-in pages (Google, X, Facebook, Apple…).
             val g = AuthHosts::guard
             if (settings.doNotTrack) tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts.DNT), setOf("*")))
-            tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts14.VIDEO_WATCH), setOf("*")))
+            tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts153.VIDEO_WATCH), setOf("*")))
             if (settings.fingerprintProtection)
                 tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts14.fingerprint(settings.shieldDisabledHosts)), setOf("*")))
             tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, Scripts.YOUTUBE_SUPPORT,
+                setOf("https://youtube.com", "https://*.youtube.com")))
+            // Never resume a YouTube video the user paused (v1.5.3).
+            tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, Scripts153.YT_PAUSE_GUARD,
                 setOf("https://youtube.com", "https://*.youtube.com")))
             if (settings.adBlock && settings.aggressiveBlocking) {
                 if (ytShieldOn()) tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, Scripts.YOUTUBE_ADBLOCK,
                     setOf("https://youtube.com", "https://*.youtube.com")))
                 tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*")))
+                tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(videoAdSkipScript()), setOf("*")))
             }
         }
     }
@@ -477,13 +494,30 @@ class BrowserController(val activity: MainActivity) {
     private fun injectEarlyFallback(view: WebView, tab: BrowserTab) {
         if (docStartSupported) return
         if (AuthHosts.isTrusted(tab.pageUrl)) return
-        view.evaluateJavascript(Scripts14.VIDEO_WATCH, null)
-        tab.pageHost?.let { h -> if (isYouTube(h)) view.evaluateJavascript(Scripts.YOUTUBE_SUPPORT, null) }
+        view.evaluateJavascript(Scripts153.VIDEO_WATCH, null)
+        tab.pageHost?.let { h -> if (isYouTube(h)) { view.evaluateJavascript(Scripts.YOUTUBE_SUPPORT, null); view.evaluateJavascript(Scripts153.YT_PAUSE_GUARD, null) } }
         if (settings.fingerprintProtection) view.evaluateJavascript(Scripts14.fingerprint(settings.shieldDisabledHosts), null)
         if (!tab.shieldOn || !settings.adBlock || !settings.aggressiveBlocking) return
         val host = tab.pageHost ?: return
         if (host == "youtube.com" || host.endsWith(".youtube.com")) view.evaluateJavascript(Scripts.YOUTUBE_ADBLOCK, null)
         view.evaluateJavascript(Scripts.antiPopup(settings.shieldDisabledHosts), null)
+        if (!isYouTube(host)) view.evaluateJavascript(videoAdSkipScript(), null)
+    }
+
+    /** Pre-roll ad skipper, switched off on sites in the shield panel's list (and where the shield is off). */
+    private fun videoAdSkipScript(): String {
+        val off = org.json.JSONArray((settings.videoAdSkipOffHosts + settings.shieldDisabledHosts).toList())
+        return "(function(OFF){var h=location.hostname,b=h.replace(/^www\\./,'');for(var i=0;i<OFF.length;i++){var o=OFF[i].replace(/^www\\./,'');" +
+            "if(b===o||b.endsWith('.'+o))return;}" + Scripts153.VIDEO_AD_SKIP + "})(" + off + ");"
+    }
+
+    fun toggleVideoAdSkip() {
+        val t = current ?: return
+        val host = t.pageHost ?: return
+        val on = !settings.isVideoAdSkipOn(host)
+        settings.setVideoAdSkip(host, on)
+        tabs.forEach { installScripts(it) }
+        t.webView?.reload()
     }
 
     /** Same-site check used by the pop-up guard ("example.co.uk" style suffixes roughly handled). */
@@ -901,7 +935,8 @@ class BrowserController(val activity: MainActivity) {
     }
 
     /** Opens the built-in player. [sources] = other qualities of the same media (label to url). */
-    fun openPlayer(url: String, title: String?, sources: List<Pair<String, String>> = emptyList(), tab: BrowserTab? = current, positionMs: Long = 0, pip: Boolean = false, audioUrl: String? = null) {
+    fun openPlayer(url: String, title: String?, sources: List<Pair<String, String>> = emptyList(), tab: BrowserTab? = current, positionMs: Long = 0, pip: Boolean = false, audioUrl: String? = null,
+                   offer: DlOffer? = null) {
         val i = Intent(activity, PlayerActivity::class.java)
             .putExtra(PlayerActivity.EXTRA_POSITION, positionMs)
             .putExtra(PlayerActivity.EXTRA_START_PIP, pip)
@@ -913,6 +948,7 @@ class BrowserController(val activity: MainActivity) {
             // The player may offer Download in its menu (never for YouTube / DRM / generated URLs).
             i.putExtra(PlayerActivity.EXTRA_CAN_DOWNLOAD, !com.nymbrows.browser.core.MediaPairing.isExcluded(url) && tab?.let { isYouTubeTab(it) } != true)
             tab?.url?.let { i.putExtra(PlayerActivity.EXTRA_REFERER, it) }
+            offer?.let { i.putExtra(PlayerActivity.EXTRA_OFFER, it.toJson()) }
             if (tab?.incognito != true) runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.let { i.putExtra(PlayerActivity.EXTRA_COOKIE, it) }
         } else i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         if (sources.size > 1) {
@@ -993,67 +1029,102 @@ class BrowserController(val activity: MainActivity) {
         }
     }
 
-    /** A stream to open / download: video (or HLS) URL plus its separate audio URL when the site splits them. */
-    data class ActiveStream(val url: String, val kind: String, val audioUrl: String?, val title: String)
+    /** Shown when the video on screen can't be mapped to its file with certainty (v1.5.3). */
+    private val notDetected = "Couldn't detect this video, play it for a second and try again"
 
     /**
-     * The video that is playing now (or was playing last) on this page, as one stream: never the list of
-     * everything sniffed. Progressive files are used as they are; MSE players (Instagram, Facebook) report
-     * the exact video + audio files feeding the element; otherwise the newest sniffed pair is used.
+     * Measures every <video> on the page right now and picks the one on screen (largest visible area,
+     * at least 50 % visible, preferring one that plays and advances): never a cached element.
      */
-    fun activeStream(tab: BrowserTab): ActiveStream? {
-        val v = tab.playingVideo ?: tab.lastVideo
-        val title = tab.title
-        if (v != null && v.src.startsWith("http") && !EXCLUDED_MEDIA.containsMatchIn(v.src))
-            return ActiveStream(normalizeMediaUrl(v.src), if (HLS_EXT.containsMatchIn(v.src)) "hls" else "video", null, title)
-        if (v != null && v.src.startsWith("blob:") || v == null) {
-            // HLS played through MSE: the newest master playlist belongs to the active player.
-            if (v?.videoUrl.isNullOrBlank()) tab.media.lastOrNull { it.kind == "hls" }?.let { return ActiveStream(it.url, "hls", null, title) }
+    fun pickVideo(tab: BrowserTab, cb: (VideoCandidate?, List<VideoCandidate>) -> Unit) {
+        val wv = tab.webView ?: run { cb(null, emptyList()); return }
+        wv.evaluateJavascript("window.__nymVideoList?window.__nymVideoList():'null'") { r ->
+            val list = VideoPick.parseList(r)
+            cb(VideoPick.choose(list), list)
         }
-        val sniffed = tab.media.filter { it.kind == "video" || it.kind == "audio" }.map { it.url }
-        val pair = com.nymbrows.browser.core.MediaPairing.pick(v?.videoUrl, v?.audioUrl, sniffed) ?: return null
-        if (pair.first.substringBefore('?').let { HLS_EXT.containsMatchIn(it) }) return ActiveStream(pair.first, "hls", null, title)
-        return ActiveStream(pair.first, "video", pair.second, title)
     }
 
-    /** Media the playing video can be opened / downloaded from (best first): only the active video. */
-    fun videoCandidates(tab: BrowserTab): List<MediaItem> =
-        activeStream(tab)?.let { listOf(MediaItem(it.url, it.kind, it.title)) } ?: emptyList()
-
-    /** True when a video has played on this page (the sheet then shows only that video). */
-    fun hasActiveVideo(tab: BrowserTab) = tab.playingVideo != null || tab.lastVideo != null
+    private fun sniffed(tab: BrowserTab) = tab.media.filter { it.kind == "video" || it.kind == "audio" || it.kind == "hls" }.map { it.url }
 
     fun isYouTubeTab(tab: BrowserTab?) = tab?.pageHost?.let { isYouTube(it) } == true
 
-    /** Video toolbar: open the playing video in the NymBrows player (fullscreen or picture-in-picture). */
+    /** Video toolbar: open the video on screen in the NymBrows player (fullscreen or picture-in-picture). */
     fun videoToPlayer(pip: Boolean) {
         val tab = current ?: return
         val wv = tab.webView ?: return
-        val cands = if (isYouTubeTab(tab)) emptyList() else videoCandidates(tab)
-        if (cands.isEmpty()) {
-            // Stream the page protects or builds itself (YouTube, MSE): use the page's own player.
-            if (pip) floatVideo() else wv.evaluateJavascript(Scripts.VIDEO_FULLSCREEN, null)
+        if (isYouTubeTab(tab)) {
+            // YouTube is never played natively: the page's own player goes fullscreen / floats.
+            if (pip) floatVideo() else wv.evaluateJavascript(Scripts153.PAGE_FULLSCREEN, null)
             return
         }
-        wv.evaluateJavascript("window.__nymVideoState?window.__nymVideoState():'null'") { r ->
-            val info = parseVideo(r)
-            if (info != null && (info.src.startsWith("http") || info.videoUrl.isNotBlank())) tab.lastVideo = info
-            val best = activeStream(tab) ?: return@evaluateJavascript
-            val pos = ((info?.time ?: tab.playingVideo?.time ?: 0.0) * 1000).toLong()
+        pickVideo(tab) { c, _ ->
+            val st = c?.let { StreamResolver.resolve(it, sniffed(tab)) }
+            if (c == null || st == null) {
+                // A video we can't map (DRM, worker-fed MSE): Float still works with the page's own player.
+                if (pip && c != null) floatVideo() else show(notDetected)
+                return@pickVideo
+            }
+            val pos = (c.time * 1000).toLong()
+            val offer = buildOfferNow(tab, c, st)
             wv.evaluateJavascript("window.__nymVideoPause&&window.__nymVideoPause()", null)
-            openPlayer(best.url, tab.title, emptyList(), tab, pos, pip, best.audioUrl)
+            openPlayer(st.url, captionOr(tab, c), emptyList(), tab, pos, pip, st.audioUrl, offer)
         }
     }
 
+    private fun captionOr(tab: BrowserTab, c: VideoCandidate): String = tab.title.ifBlank { c.title }
+
+    private fun offerOptions(tab: BrowserTab, c: VideoCandidate, st: ResolvedStream): List<DlOption> {
+        if (st.kind == "hls") {
+            val vs = tab.hlsVariants[st.url]
+            if (!vs.isNullOrEmpty()) return vs.map { v -> DlOption(v.url, v.height, v.width, v.bandwidth, MediaReps.codecName(v.codecs ?: ""), v.audioUrl, hls = true) }
+        }
+        return OfferBuilder.options(st, tab.reps.toList(), c.width, c.height)
+    }
+
+    private fun offerDuration(c: VideoCandidate, st: ResolvedStream): Double =
+        c.duration.takeIf { it > 0 } ?: MediaPairing.durationOf(st.url) ?: 0.0
+
+    /** Offer without a thumbnail (for the player's ⋮ › Download). */
+    private fun buildOfferNow(tab: BrowserTab, c: VideoCandidate, st: ResolvedStream): DlOffer {
+        val (ua, ref, cookie) = mediaHeaders(tab, st.url)
+        return DlOffer(captionOr(tab, c), null, offerDuration(c, st), offerOptions(tab, c, st), tab.url, ua, ref, cookie, tab.pageHost?.removePrefix("www.") ?: "")
+    }
+
+    /** Download sheet for the video on screen (the pill's Download / Save to Playlist, the toolbar's media button). */
     fun openQualitySheet(playlist: Boolean) {
         val tab = current ?: return
         if (isYouTubeTab(tab)) { show("YouTube videos can't be downloaded"); return }
         scanMedia()
-        // Refresh which video is active (and its stream URLs) before the sheet lists it.
-        tab.webView?.evaluateJavascript("window.__nymVideoState?window.__nymVideoState():'null'") { r ->
-            parseVideo(r)?.let { v -> if (v.src.startsWith("http") || v.videoUrl.isNotBlank()) tab.lastVideo = v }
+        pickVideo(tab) { c, all ->
+            if (c == null) {
+                // No video on screen: pages that only link to media files keep the plain list.
+                if (all.none { it.playing } && tab.media.isNotEmpty()) qualitySheetPlaylist = playlist else show(notDetected)
+                return@pickVideo
+            }
+            val st = StreamResolver.resolve(c, sniffed(tab)) ?: run { show(notDetected); return@pickVideo }
+            uiScope.launch {
+                if (st.kind == "hls" && !tab.hlsVariants.containsKey(st.url)) {
+                    loadHlsVariants(tab, MediaItem(st.url, "hls", tab.title))
+                    repeat(15) { if (!tab.hlsVariants.containsKey(st.url) && tab.mediaMeta[st.url]?.done != true) kotlinx.coroutines.delay(200) }
+                }
+                val base = buildOfferNow(tab, c, st).copy(preferPrivate = playlist)
+                val wv = tab.webView ?: return@launch
+                wv.evaluateJavascript("(function(){try{var i=${c.index};return JSON.stringify({cap:window.__nymCaption?__nymCaption(i):'',frame:window.__nymFrame?__nymFrame(i,360):'',poster:window.__nymPosterOf?__nymPosterOf(i):''});}catch(e){return '{}';}})()") { r ->
+                    val o = runCatching { JSONObject(if (r != null && r.startsWith("\"")) JSONArray("[$r]").getString(0) else r ?: "{}") }.getOrNull() ?: JSONObject()
+                    val cap = o.optString("cap").trim().ifBlank { base.title }
+                    val frame = o.optString("frame"); val poster = o.optString("poster")
+                    uiScope.launch {
+                        val thumb = withContext(Dispatchers.IO) { if (frame.startsWith("data:image")) MediaSave.saveThumb(activity, frame) else null }
+                        val offer = base.copy(title = cap, thumb = thumb)
+                        downloadOffer = offer
+                        if (thumb == null && poster.startsWith("http")) {
+                            val p = withContext(Dispatchers.IO) { MediaSave.fetchThumb(activity, poster, base.ua, tab.url) }
+                            if (p != null && downloadOffer === offer) downloadOffer = offer.copy(thumb = p)
+                        }
+                    }
+                }
+            }
         }
-        qualitySheetPlaylist = playlist
     }
 
     fun loadHlsVariants(tab: BrowserTab, item: MediaItem) {
@@ -1107,7 +1178,8 @@ class BrowserController(val activity: MainActivity) {
             }
             else -> {
                 val tab = tabs.firstOrNull { it.webView === wv }
-                if (tab != null && tab.touchOnVideo) {
+                // On YouTube a long press belongs to the site (hold for 2x speed).
+                if (tab != null && tab.touchOnVideo && !isYouTubeTab(tab)) {
                     wv.evaluateJavascript("window.__nymLongVideo?window.__nymLongVideo():'null'") { r -> parseVideo(r)?.let { linkMenu = LinkMenu(null, null, null, it) } }
                     true
                 } else false
@@ -1135,6 +1207,13 @@ class BrowserController(val activity: MainActivity) {
             if (tab.shieldOn && !AuthHosts.isTrusted(tab.pageUrl) && !AuthHosts.isTrusted(url)) {
                 // YouTube serves its ads first-party, which host rules never block.
                 if (settings.adBlock && settings.aggressiveBlocking && tab.pageHost?.endsWith("youtube.com") == true && YT_AD_PATHS.containsMatchIn(url)) {
+                    main.post { tab.blockedAds++; tab.logBlock(url, false); settings.totalBlocked = settings.totalBlocked + 1 }
+                    return AdBlocker.emptyResponse()
+                }
+                // v1.5.3: pre-roll video-ad requests (VAST / VMAP tags, IMA ad requests, video ad servers); the IMA SDK
+                // loader itself stays, so players that need it get "no ad" and start the video.
+                if (settings.adBlock && settings.aggressiveBlocking && tab.pageHost?.let { !isYouTube(it) && settings.isVideoAdSkipOn(it) } == true &&
+                    VIDEO_AD_REQ.containsMatchIn(url)) {
                     main.post { tab.blockedAds++; tab.logBlock(url, false); settings.totalBlocked = settings.totalBlocked + 1 }
                     return AdBlocker.emptyResponse()
                 }
@@ -1229,7 +1308,7 @@ class BrowserController(val activity: MainActivity) {
             applyCookies(tab)
             tab.googleBlocked = AuthHosts.isGoogleRejected(url)
             if (AuthHosts.isGoogleSignIn(url) && !tab.googleBlocked) tab.lastGoogleUrl = url
-            if (host != tab.pageHost) { tab.blockedAds = 0; tab.blockedTrackers = 0; tab.media.clear(); tab.mediaMeta.clear(); tab.hlsVariants.clear() }
+            if (host != tab.pageHost) { tab.blockedAds = 0; tab.blockedTrackers = 0; tab.media.clear(); tab.mediaMeta.clear(); tab.hlsVariants.clear(); tab.reps.clear() }
             tab.resetPageState()
             if (tab.id == currentId) { pickerActive = false; if (qualitySheetPlaylist != null) qualitySheetPlaylist = null }
             tab.pageHost = host
@@ -1533,6 +1612,16 @@ class BrowserController(val activity: MainActivity) {
         fun isHeavyApp(host: String) = isYouTube(host) || host == "instagram.com" || host.endsWith(".instagram.com") ||
             host == "facebook.com" || host.endsWith(".facebook.com") || host.endsWith(".fb.com")
         private val EXCLUDED_MEDIA = com.nymbrows.browser.core.MediaPairing.EXCLUDED
+        /** Pre-roll video-ad requests (never applied on YouTube or trusted / sign-in sites). */
+        val VIDEO_AD_REQ = Regex(
+            "imasdk\\.googleapis\\.com/(js/sdkloader/ima3_dai|pal/|admob|js/core/(bridge|admob))|" +
+                "(pubads|securepubads)\\.g\\.doubleclick\\.net/gampad/(live/)?ads\\?[^#]*(output=(xml_)?(vast|vmap)|ad_type=video|env=(vp|instream)|vpos=preroll)|" +
+                "[?&]output=(xml_)?(vast|vmap)[0-9]?\\b|/(vast|vmap)[0-9]?(\\.xml|\\.php|\\.json|/|\\?)|/vpaid[^/]*\\.js|" +
+                "\\.fwmrm\\.net/ad/|\\bads\\.stickyadstv\\.com/|search\\.spotxchange\\.com/vast|\\.springserve\\.com/vast|" +
+                "ads\\.adaptv\\.advertising\\.com/|\\.teads\\.tv/|ssp\\.aniview\\.com/|player\\.aniview\\.com/|\\.vidoomy\\.com/|" +
+                "cd\\.connatix\\.com/|capi\\.connatix\\.com/|ads\\.viralize\\.tv/|\\.primis\\.tech/|live\\.primis\\.tech/|vid\\.springserve\\.com/|" +
+                "\\.adnxs\\.com/[^?#]*vast|ad\\.360yield\\.com/[^?#]*vast|\\.lkqd\\.net/ad|\\.vidazoo\\.com/|\\.exco\\.ai/|\\.ex\\.co/",
+            RegexOption.IGNORE_CASE)
     }
 }
 
@@ -1584,6 +1673,20 @@ class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
                 if (c.settings.mediaDetection && v.src.startsWith("http")) c.scanMedia()
             }
         }
+    }
+
+    /** A DASH manifest the page data contains (Instagram / Facebook / Threads). */
+    @android.webkit.JavascriptInterface
+    fun onManifest(xml: String?, page: String?) {
+        val reps = runCatching { com.nymbrows.browser.core.MediaReps.parseMpd(xml ?: return, page) }.getOrNull() ?: return
+        if (reps.isNotEmpty()) main.post { tab.addReps(reps) }
+    }
+
+    /** Instagram "video_versions" (progressive MP4s with audio). */
+    @android.webkit.JavascriptInterface
+    fun onVersions(json: String?) {
+        val reps = com.nymbrows.browser.core.MediaReps.parseVersions(json ?: return)
+        if (reps.isNotEmpty()) main.post { tab.addReps(reps) }
     }
 
     @android.webkit.JavascriptInterface

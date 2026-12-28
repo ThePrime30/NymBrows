@@ -203,9 +203,7 @@
         <activity
             android:name=".player.PlayerActivity"
             android:exported="false"
-            android:label="NymBrows Player"
-            android:taskAffinity="com.nymbrows.browser.player"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:theme="@style/Theme.NymBrows.Player"

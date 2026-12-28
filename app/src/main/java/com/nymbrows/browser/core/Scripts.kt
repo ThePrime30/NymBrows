@@ -82,12 +82,18 @@ object Scripts {
           function style(){if(document.getElementById('__nym_yt'))return;var s=document.createElement('style');s.id='__nym_yt';s.textContent=CSS;(document.head||document.documentElement).appendChild(s);}
           style();
           var SKIP='.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button,.ytm-skip-ad-button,button[class*="skip-ad"]';
+          // v1.5.3: acts only on the <video> inside the player that is in its ad state, only while it plays;
+          // restores exactly what it changed when the ad state ends. Never calls play(), never seeks.
+          var touched=null;
+          function restore(){var w=touched;touched=null;if(!w||!w.__nymAd)return;try{w.muted=w.__nymAd.m;w.playbackRate=w.__nymAd.r;}catch(e){}w.__nymAd=null;}
           function tick(){try{
             if(document.visibilityState==='hidden')return;
-            var ad=document.querySelector('.ad-showing,.ad-interrupting');var v=ad&&(ad.querySelector('video')||document.querySelector('video'));
-            if(ad&&v){if(!v.__nymAd){v.__nymAd={m:v.muted,r:v.playbackRate||1};}v.muted=true;try{if(v.playbackRate<8)v.playbackRate=8;}catch(e){}}
-            else{var w=document.querySelector('video');if(w&&w.__nymAd){w.muted=w.__nymAd.m;try{w.playbackRate=w.__nymAd.r;}catch(e){}w.__nymAd=null;}}
-            if(ad){var b=document.querySelector(SKIP);if(b)b.click();}
+            var ad=document.querySelector('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting,#movie_player.ad-showing');
+            var v=ad&&ad.querySelector('video');
+            if(touched&&(!ad||touched!==v||!touched.isConnected))restore();
+            if(!ad||!v)return;
+            if(!v.paused){if(!v.__nymAd)v.__nymAd={m:v.muted,r:v.playbackRate||1};touched=v;v.muted=true;try{if(v.playbackRate<8)v.playbackRate=8;}catch(e){}}
+            var b=ad.querySelector(SKIP);if(b&&b.offsetParent!==null)b.click();
           }catch(e){}}
           setInterval(tick,500);
           ['yt-navigate-finish','state-navigateend'].forEach(function(e){window.addEventListener(e,function(){style();},true);});
@@ -111,12 +117,15 @@ object Scripts {
             '#frosted-glass{display:none!important}';
           function style(){if(document.getElementById('__nym_yts'))return;var s=document.createElement('style');s.id='__nym_yts';s.textContent=CSS;(document.head||document.documentElement).appendChild(s);}
           style();document.addEventListener('DOMContentLoaded',style);
-          var sent='';
+          var sent='',seen=0;
           function check(){try{
             if(document.visibilityState==='hidden')return;
-            if(!/\/(watch|shorts|embed|live)/.test(location.pathname))return;
+            if(!/\/(watch|shorts|embed|live)/.test(location.pathname)){seen=0;return;}
             var e=document.querySelector('.ytp-error,ytm-player-error-message-renderer,.player-error-message,.ytp-error-content');
-            if(!e||!e.getClientRects().length)return;
+            // v1.5.3: only a lasting error (two checks in a row) while no video is playing counts.
+            if(!e||!e.getClientRects().length){seen=0;return;}
+            var vids=document.querySelectorAll('video');for(var i=0;i<vids.length;i++){if(!vids[i].paused&&!vids[i].ended){seen=0;return;}}
+            if(++seen<2)return;
             var key=location.pathname+location.search;if(sent===key)return;sent=key;
             var t=(e.innerText||e.textContent||'').trim().slice(0,200);
             if(window.NymBridge&&NymBridge.onPlayerError)NymBridge.onPlayerError(t);
@@ -228,18 +237,8 @@ object Scripts {
         }catch(e){}})();
     """.trimIndent()
 
-    /** Plays the first page video in fullscreen so the activity can float it (PiP). */
-    val VIDEO_FULLSCREEN = """
-        (function(){try{
-          var vs=[].slice.call(document.querySelectorAll('video'));
-          if(!vs.length)return 'none';
-          vs.sort(function(a,b){return (b.clientWidth*b.clientHeight)-(a.clientWidth*a.clientHeight);});
-          var v=vs.find(function(x){return !x.paused;})||vs[0];
-          try{v.play();}catch(e){}
-          var r=v.requestFullscreen||v.webkitRequestFullscreen||v.webkitEnterFullscreen;
-          if(r){r.call(v);return 'ok';}return 'nofs';
-        }catch(e){return 'err';}})();
-    """.trimIndent()
+    /** Page fullscreen for the video on screen (v1.5.3: never calls play()). */
+    val VIDEO_FULLSCREEN get() = Scripts153.PAGE_FULLSCREEN
 
     val HAS_PLAYING_VIDEO = "(function(){return [].some.call(document.querySelectorAll('video'),function(v){return !v.paused&&!v.ended;});})();"
 

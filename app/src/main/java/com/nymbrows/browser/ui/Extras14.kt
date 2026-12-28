@@ -77,7 +77,9 @@ fun luminance(c: Int): Float {
  * [Fullscreen in NymBrows player] [Hide]. By default it sits at the right, high enough to clear a site's
  * own bottom navigation (Instagram, Facebook, YouTube). Long-press and drag moves it anywhere; the spot is
  * remembered (as fractions of the screen, so it also fits after rotation) and can be reset in Settings.
- * On YouTube only Float / Fullscreen are offered.
+ * On YouTube only Float / Fullscreen are offered and the pill docks top-right; on Instagram / Facebook
+ * reels it is compact and sits right, above the like / comment column. The full-size box around it is
+ * layout only (no pointer input), so only the pill itself takes touches; everything else reaches the page.
  */
 @Composable
 fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
@@ -86,6 +88,10 @@ fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
     val s = c.settings
     val visible = v != null && !tab.showHome && s.videoToolbar && tab.videoBarDismissedFor != tab.url && c.customView == null
     val yt = c.isYouTubeTab(tab)
+    // Instagram / Facebook / Threads reels: a compact pill that sits right, above the like / comment column.
+    val social = !yt && tab.pageHost?.let { h -> listOf("instagram.com", "facebook.com", "fb.com", "threads.net", "threads.com", "tiktok.com").any { h == it || h.endsWith(".$it") } } == true
+    val compact = yt || social
+    val topBar = s.toolbarPosition == com.nymbrows.browser.core.ToolbarPosition.TOP
     val barH = PieceSize + 20.dp
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -99,10 +105,20 @@ fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
         val barPx = with(density) { barH.toPx() }
         fun freeW() = (maxW - pill.width).coerceAtLeast(0f)
         fun freeH() = (maxH - pill.height).coerceAtLeast(0f)
+        // YouTube: docked top-right below the site's header (never over the centre of the video).
+        val ytTop = with(density) { ((if (topBar) PieceSize + 12.dp else 0.dp) + 60.dp).toPx() }
+        // Social reels: clear of the bottom nav (~56 dp) and the like / comment / share column (~300 dp).
+        val socialLift = with(density) { 372.dp.toPx() }
+        val sx = if (yt) s.ytPillX else s.videoPillX
+        val sy = if (yt) s.ytPillY else s.videoPillY
         fun pos(): androidx.compose.ui.geometry.Offset {
             drag?.let { return it }
-            return if (s.videoPillX >= 0f && s.videoPillY >= 0f) androidx.compose.ui.geometry.Offset(s.videoPillX * freeW(), s.videoPillY * freeH())
-            else androidx.compose.ui.geometry.Offset(freeW() - margin, freeH() - lift - shown.value * barPx)
+            return when {
+                sx >= 0f && sy >= 0f -> androidx.compose.ui.geometry.Offset(sx * freeW(), sy * freeH())
+                yt -> androidx.compose.ui.geometry.Offset(freeW() - margin * 0.5f, ytTop)
+                social -> androidx.compose.ui.geometry.Offset(freeW() - margin * 0.5f, (freeH() - socialLift).coerceAtLeast(maxH * 0.3f))
+                else -> androidx.compose.ui.geometry.Offset(freeW() - margin, freeH() - lift - shown.value * barPx)
+            }
         }
         AnimatedVisibility(
             visible,
@@ -116,7 +132,7 @@ fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
         ) {
             val shape = RoundedCornerShape(50)
             Row(
-                Modifier.height(48.dp)
+                Modifier.height(if (compact) 42.dp else 48.dp)
                     .shadow(if (drag != null) 18.dp else 10.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = 0.25f), spotColor = Color.Black.copy(alpha = 0.3f))
                     .smokeGlass(haze, shape)
                     .pointerInput(maxW, maxH) {
@@ -145,8 +161,9 @@ fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
                                 ch.consume()
                             }
                             drag?.let { o ->
-                                s.videoPillX = if (freeW() > 0f) (o.x / freeW()).coerceIn(0f, 1f) else 1f
-                                s.videoPillY = if (freeH() > 0f) (o.y / freeH()).coerceIn(0f, 1f) else 1f
+                                val fx = if (freeW() > 0f) (o.x / freeW()).coerceIn(0f, 1f) else 1f
+                                val fy = if (freeH() > 0f) (o.y / freeH()).coerceIn(0f, 1f) else 1f
+                                if (yt) { s.ytPillX = fx; s.ytPillY = fy } else { s.videoPillX = fx; s.videoPillY = fy }
                             }
                             drag = null
                         }
@@ -154,13 +171,14 @@ fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // YouTube: Float and Fullscreen only (the page's own player; never downloaded or played natively).
                 if (!yt) {
-                    VtIcon(Icons.Rounded.LibraryAdd, "Save to Playlist") { c.openQualitySheet(playlist = true) }
-                    VtIcon(Icons.Rounded.Download, "Download video") { c.openQualitySheet(playlist = false) }
+                    VtIcon(Icons.Rounded.LibraryAdd, "Save to Playlist", compact) { c.openQualitySheet(playlist = true) }
+                    VtIcon(Icons.Rounded.Download, "Download video", compact) { c.openQualitySheet(playlist = false) }
                 }
-                if (pipAvailable) VtIcon(Icons.Rounded.PictureInPictureAlt, "Floating video") { c.videoToPlayer(pip = true) }
-                VtIcon(Icons.Rounded.Fullscreen, "Open in NymBrows player") { c.videoToPlayer(pip = false) }
-                Box(Modifier.size(30.dp).clip(CircleShape).clickable {
+                if (pipAvailable) VtIcon(Icons.Rounded.PictureInPictureAlt, "Floating video", compact) { c.videoToPlayer(pip = true) }
+                VtIcon(Icons.Rounded.Fullscreen, if (yt) "Fullscreen" else "Open in NymBrows player", compact) { c.videoToPlayer(pip = false) }
+                Box(Modifier.size(if (compact) 26.dp else 30.dp).clip(CircleShape).clickable {
                     tab.videoBarDismissedFor = tab.url; c.show("Video pill hidden on this page")
                 }, contentAlignment = Alignment.Center) { ShadowIcon(Icons.Rounded.Close, "Hide on this page", Modifier.size(16.dp)) }
             }
@@ -169,9 +187,9 @@ fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
 }
 
 @Composable
-private fun VtIcon(icon: ImageVector, desc: String, onClick: () -> Unit) {
-    Box(Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        ShadowIcon(icon, desc, Modifier.size(23.dp))
+private fun VtIcon(icon: ImageVector, desc: String, compact: Boolean = false, onClick: () -> Unit) {
+    Box(Modifier.size(if (compact) 38.dp else 44.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        ShadowIcon(icon, desc, Modifier.size(if (compact) 20.dp else 23.dp))
     }
 }
 
@@ -182,13 +200,9 @@ private data class QualityRow(val label: String, val detail: String, val url: St
 private fun rowsFor(c: BrowserController, tab: BrowserTab): List<QualityRow> {
     val items = LinkedHashMap<String, MediaItem>()
     var pairedAudio: String? = null
-    val active = if (c.hasActiveVideo(tab)) c.activeStream(tab) else null
-    if (c.hasActiveVideo(tab)) {
-        // A video played on this page: list only that video (and its paired audio), never every sniffed stream.
-        active?.let { items[it.url] = MediaItem(it.url, it.kind, it.title); pairedAudio = it.audioUrl }
-    } else {
-        tab.media.forEach { if (!items.containsKey(it.url)) items[it.url] = it }
-    }
+    // v1.5.3: this list is only used for pages without a video on screen (links to media files);
+    // a playing video always gets the download sheet for that one video.
+    tab.media.forEach { if (!items.containsKey(it.url)) items[it.url] = it }
     val rows = ArrayList<QualityRow>()
     for (m in items.values) {
         if (m.kind == "hls") {
@@ -582,7 +596,7 @@ fun PlaylistScreen(c: BrowserController, onBack: () -> Unit) {
                         .combinedClickable(onLongClick = { editing = e }) {
                             val idx = list.indexOf(e)
                             val i = android.content.Intent(c.activity, com.nymbrows.browser.player.PlayerActivity::class.java)
-                                .putExtra(com.nymbrows.browser.player.PlayerActivity.EXTRA_QUEUE_URLS, list.map { android.net.Uri.fromFile(java.io.File(it.path)).toString() }.toTypedArray())
+                                .putExtra(com.nymbrows.browser.player.PlayerActivity.EXTRA_QUEUE_URLS, list.map { PlaylistStore.uriOf(it.path).toString() }.toTypedArray())
                                 .putExtra(com.nymbrows.browser.player.PlayerActivity.EXTRA_QUEUE_TITLES, list.map { it.title }.toTypedArray())
                                 .putExtra(com.nymbrows.browser.player.PlayerActivity.EXTRA_QUEUE_INDEX, idx)
                             runCatching { c.activity.startActivity(i) }

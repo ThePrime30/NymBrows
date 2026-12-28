@@ -21,6 +21,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -81,7 +83,8 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-private enum class Aspect(val label: String) { FIT("Fit"), FILL("Fill"), STRETCH("Stretch") }
+/** Fit = whole picture (letterbox), Fill = stretched to the screen, Zoom = cropped to fill the screen. */
+private enum class Aspect(val label: String) { FIT("Fit"), FILL("Fill"), ZOOM("Zoom") }
 
 private data class TrackOption(val label: String, val group: Tracks.Group?, val index: Int, val selected: Boolean)
 
@@ -109,9 +112,22 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_AUDIO_URL = "audio_url"
         /** The ⋮ menu may offer Download (false for YouTube / DRM / local files). */
         const val EXTRA_CAN_DOWNLOAD = "can_download"
+        /** The video's download offer from the browser (JSON of [com.nymbrows.browser.download.DlOffer]). */
+        const val EXTRA_OFFER = "offer"
         /** The player the background-playback service wraps in a MediaSession. */
         @Volatile var sharedPlayer: ExoPlayer? = null
+        /** The one live player (a new one replaces a floating one, so two never play at once). */
+        @Volatile private var live: java.lang.ref.WeakReference<PlayerActivity>? = null
     }
+
+    private var offer: com.nymbrows.browser.download.DlOffer? = null
+    var audioOnly by mutableStateOf(false)
+        private set
+    /** Sleep timer: wall-clock end (ms) or 0; [sleepAtEnd] pauses at the end of the video. */
+    var sleepAt by mutableLongStateOf(0L)
+    var sleepAtEnd by mutableStateOf(false)
+        private set
+    private var pendingPermission: (() -> Unit)? = null
 
     private var queueTitles: List<String> = emptyList()
     var queueSize by mutableIntStateOf(1)
@@ -122,9 +138,9 @@ class PlayerActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private var inPip by mutableStateOf(false)
     private var videoTitle by mutableStateOf("")
-    private var sources by mutableStateOf<List<Pair<String, String>>>(emptyList())
-    private var currentUrl by mutableStateOf("")
-    private var vSize by mutableStateOf(VideoSize.UNKNOWN)
+    var sources by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    var currentUrl by mutableStateOf("")
+    var vSize by mutableStateOf(VideoSize.UNKNOWN)
     /** Audio-only stream paired with [currentUrl] (merged at playback, muxed on download). */
     var currentAudio by mutableStateOf<String?>(null)
         private set
@@ -134,6 +150,15 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        live?.get()?.takeIf { it !== this && !it.isFinishing }?.let { old ->
+            // A floating player from before: stop it (and its media session) so this one takes over.
+            old.player?.pause(); old.finish()
+            if (sharedPlayer === old.player) { sharedPlayer = null; runCatching { stopService(Intent(this, PlaybackService::class.java)) } }
+        }
+        live = java.lang.ref.WeakReference(this)
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { close() }
+        })
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
@@ -227,7 +252,7 @@ class PlayerActivity : ComponentActivity() {
             sources = emptyList()
             orientationDecided = false
             val p = player ?: return
-            currentAudio = null; canDownload = false
+            currentAudio = null; canDownload = false; offer = null
             p.setMediaItems(qUrls.mapIndexed { k, u -> item(u, titles.getOrNull(k)) }, start, savedPosition(qUrls[start]))
             queueSize = qUrls.size
             videoTitle = titles.getOrNull(start) ?: "Video"; currentUrl = qUrls[start]
@@ -236,6 +261,7 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         val url = i.getStringExtra(EXTRA_URL) ?: i.dataString ?: run { if (player?.mediaItemCount == 0) finish(); return }
+        offer = com.nymbrows.browser.download.DlOffer.fromJson(i.getStringExtra(EXTRA_OFFER))
         queueTitles = emptyList(); queueSize = 1
         currentAudio = i.getStringExtra(EXTRA_AUDIO_URL)?.takeIf { it.startsWith("http") }
         canDownload = i.getBooleanExtra(EXTRA_CAN_DOWNLOAD, false) && url.startsWith("http")
@@ -297,7 +323,55 @@ class PlayerActivity : ComponentActivity() {
     /** True when the ⋮ menu can download what is playing. */
     val downloadable: Boolean get() = canDownload && !com.nymbrows.browser.core.MediaPairing.isExcluded(currentUrl)
 
-    /** ⋮ › Download: saves the playing video (with its audio muxed in) through NymBrows' download manager. */
+    /** The offer the ⋮ › Download sheet shows: the browser's (all renditions) or the file playing now. */
+    fun currentOffer(): com.nymbrows.browser.download.DlOffer? {
+        if (!downloadable) return null
+        offer?.let { return it }
+        val hls = Regex("\\.m3u8(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(currentUrl)
+        val v = vSize
+        return com.nymbrows.browser.download.DlOffer(videoTitle, null, (player?.duration ?: 0).coerceAtLeast(0) / 1000.0,
+            listOf(com.nymbrows.browser.core.DlOption(currentUrl, v.height, v.width, 0, "", currentAudio, hls = hls, combined = true)),
+            intent.getStringExtra(EXTRA_REFERER), intent.getStringExtra(EXTRA_UA), intent.getStringExtra(EXTRA_REFERER), intent.getStringExtra(EXTRA_COOKIE),
+            intent.getStringExtra(EXTRA_REFERER)?.let { android.net.Uri.parse(it).host?.removePrefix("www.") } ?: "")
+    }
+
+    /** Storage permission for Android 9 and older; [retry] runs once it is granted. */
+    fun ensureStorage(retry: () -> Unit): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return true
+        if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED) return true
+        pendingPermission = retry
+        androidx.core.app.ActivityCompat.requestPermissions(this, arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 41)
+        return false
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        @Suppress("DEPRECATION") super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val r = pendingPermission; pendingPermission = null
+        if (requestCode == 41 && grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) r?.invoke()
+    }
+
+    fun switchAudioOnly(on: Boolean) {
+        audioOnly = on
+        player?.let { p -> p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, on).build() }
+    }
+
+    fun setSleep(minutes: Int, endOfVideo: Boolean) {
+        sleepAt = if (minutes > 0) System.currentTimeMillis() + minutes * 60_000L else 0L
+        sleepAtEnd = endOfVideo
+        player?.pauseAtEndOfMediaItems = endOfVideo
+    }
+
+    /** Back / ← : leaves the player. A player that floated (PiP gives it its own task) returns to the browser task. */
+    fun close() {
+        savePosition()
+        if (isTaskRoot) {
+            runCatching { startActivity(Intent(this, com.nymbrows.browser.MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)) }
+            finishAndRemoveTask()
+        } else finish()
+    }
+
+    /** Legacy direct download (kept for callers without the sheet). */
     fun downloadCurrent() {
         if (!downloadable) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
@@ -374,7 +448,8 @@ class PlayerActivity : ComponentActivity() {
         inPip = isInPictureInPictureMode
         // PiP window closed with its X: the activity is already stopped -> stop playback.
         if (!isInPictureInPictureMode && !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
-            player?.pause(); finish()
+            player?.pause()
+            if (isTaskRoot) finishAndRemoveTask() else finish()
         }
     }
 
@@ -383,13 +458,14 @@ class PlayerActivity : ComponentActivity() {
         savePosition()
         // With background play on, audio keeps going (MediaSession notification); otherwise pause.
         val pip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
-        if (!pip && !NymApp.get(this).settings.backgroundPlay) player?.pause()
+        if (!pip && !audioOnly && !NymApp.get(this).settings.backgroundPlay) player?.pause()
     }
 
     override fun onDestroy() {
         savePosition()
-        if (sharedPlayer === player) sharedPlayer = null
-        runCatching { stopService(Intent(this, PlaybackService::class.java)) }
+        val mine = sharedPlayer === player
+        if (mine) { sharedPlayer = null; runCatching { stopService(Intent(this, PlaybackService::class.java)) } }
+        if (live?.get() === this) live = null
         player?.release(); player = null
         super.onDestroy()
     }
@@ -418,6 +494,9 @@ class PlayerActivity : ComponentActivity() {
         var aspect by remember { mutableStateOf(Aspect.FIT) }
         var zoom by remember { mutableFloatStateOf(1f) }
         var orientLocked by remember { mutableStateOf(false) }
+        var showOptions by remember { mutableStateOf(false) }
+        var dlOffer by remember { mutableStateOf<com.nymbrows.browser.download.DlOffer?>(null) }
+        var repeat by remember { mutableIntStateOf(p.repeatMode) }
 
         // gesture overlays
         var indicator by remember { mutableStateOf<Pair<ImageVector, Float>?>(null) } // icon + 0..1 level
@@ -458,6 +537,16 @@ class PlayerActivity : ComponentActivity() {
         LaunchedEffect(showControls, isPlaying, interaction) {
             if (showControls && isPlaying) { delay(3500); showControls = false }
         }
+        // Sleep timer: pause when the time is up (end-of-video uses the player's pause-at-end).
+        LaunchedEffect(act.sleepAt) {
+            while (act.sleepAt > 0) {
+                val left = act.sleepAt - System.currentTimeMillis()
+                if (left <= 0) { p.pause(); act.setSleep(0, false); toast = "Sleep timer: paused"; break }
+                delay(left.coerceAtMost(1000))
+            }
+        }
+        LaunchedEffect(ended, isPlaying) { if (act.sleepAtEnd && (ended || (!isPlaying && p.playbackState == Player.STATE_READY && p.currentPosition >= p.duration - 600))) act.setSleep(0, false) }
+        BackHandler(showOptions || dlOffer != null) { if (dlOffer != null) dlOffer = null else showOptions = false }
         LaunchedEffect(indicator) { if (indicator != null) { delay(900); indicator = null } }
         LaunchedEffect(toast) { if (toast != null) { delay(1100); toast = null } }
         LaunchedEffect(showUnlock) { if (showUnlock) { delay(2500); showUnlock = false } }
@@ -500,7 +589,7 @@ class PlayerActivity : ComponentActivity() {
                         is Gesture.Pinch -> zoom = (zoom * gesture.factor).coerceIn(0.6f, 4f)
                         is Gesture.PinchEnd -> {
                             when {
-                                aspect == Aspect.FIT && zoom > 1.15f -> { aspect = Aspect.FILL; zoom = 1f; toast = "Fill" }
+                                aspect == Aspect.FIT && zoom > 1.15f -> { aspect = Aspect.ZOOM; zoom = 1f; toast = "Zoom" }
                                 aspect != Aspect.FIT && zoom < 0.9f -> { aspect = Aspect.FIT; zoom = 1f; toast = "Fit" }
                                 zoom in 0.9f..1.1f -> zoom = 1f
                                 zoom < 0.9f -> zoom = 1f
@@ -519,8 +608,8 @@ class PlayerActivity : ComponentActivity() {
                 val ca = cw.value / ch.value
                 val (w, h) = when (aspect) {
                     Aspect.FIT -> if (va > ca) cw to cw / va else ch * va to ch
-                    Aspect.FILL -> if (va > ca) ch * va to ch else cw to cw / va
-                    Aspect.STRETCH -> cw to ch
+                    Aspect.FILL -> cw to ch
+                    Aspect.ZOOM -> if (va > ca) ch * va to ch else cw to cw / va
                 }
                 // SurfaceView-based PlayerView (no built-in controller: the controls are ours). A SurfaceView
                 // composes on the hardware overlay, uses less power than a TextureView and survives rotation:
@@ -600,21 +689,10 @@ class PlayerActivity : ComponentActivity() {
                         Modifier.align(Alignment.TopCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.displayCutout).padding(horizontal = 8.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        CtlIcon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") { act.finish() }
+                        CtlIcon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") { act.close() }
                         Text(act.videoTitle, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(horizontal = 6.dp))
-                        // Landscape has room for the track pickers in the bar; portrait keeps them in the ⋮ menu's reach.
-                        val wide = LocalConfiguration.current.screenWidthDp >= 600 ||
-                            LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-                        QualityMenu(act, p, tracks) { interaction++; toast = it }
-                        if (wide) {
-                            TrackMenu(p, tracks, C.TRACK_TYPE_AUDIO, Icons.Rounded.Audiotrack, "Audio track") { interaction++; toast = it }
-                            TrackMenu(p, tracks, C.TRACK_TYPE_TEXT, Icons.Rounded.ClosedCaption, "Subtitles") { interaction++; toast = it }
-                        }
-                        if (com.nymbrows.browser.ui.pipAvailable) CtlIcon(Icons.Rounded.PictureInPictureAlt, "Picture-in-picture") { act.enterPip() }
-                        MoreMenu(act, p, tracks, speed, wide,
-                            onSpeed = { s -> speed = s; p.setPlaybackSpeed(s); interaction++; toast = "Speed ${fmtSpeed(s)}" },
-                            onMessage = { interaction++; toast = it })
+                        CtlIcon(Icons.Rounded.MoreVert, "Options") { showOptions = true; interaction++ }
                     }
 
                     // center
@@ -676,11 +754,9 @@ class PlayerActivity : ComponentActivity() {
                             )
                             Text(if (duration > 0) fmt(duration) else "--:--", color = Color.White, fontSize = 12.sp)
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CtlIcon(Icons.Rounded.Lock, "Lock screen") { locked = true; showControls = false; toast = "Screen locked" }
-                            CtlIcon(Icons.Rounded.AspectRatio, "Aspect ratio") {
-                                aspect = Aspect.entries[(aspect.ordinal + 1) % Aspect.entries.size]; zoom = 1f; toast = aspect.label; interaction++
-                            }
+                        // One clean control row: touch lock · rotate · rotation lock · aspect · audio only · PiP
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            CtlIcon(Icons.Rounded.Lock, "Lock touch") { locked = true; showControls = false; toast = "Touch locked" }
                             CtlIcon(Icons.Rounded.ScreenRotation, "Rotate") {
                                 val land = act.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                                 act.requestedOrientation = if (land) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -692,8 +768,53 @@ class PlayerActivity : ComponentActivity() {
                                 act.requestedOrientation = if (orientLocked) ActivityInfo.SCREEN_ORIENTATION_LOCKED else ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                                 toast = if (orientLocked) "Rotation locked" else "Auto-rotate"; interaction++
                             }
-                            Spacer(Modifier.weight(1f))
-                            Text(aspect.label + if (zoom != 1f) " · %.1fx".format(zoom) else "", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
+                            Box(Modifier.clip(RoundedCornerShape(50)).clickable {
+                                aspect = Aspect.entries[(aspect.ordinal + 1) % Aspect.entries.size]; zoom = 1f; toast = aspect.label; interaction++
+                            }.padding(horizontal = 10.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.AspectRatio, "Aspect", tint = Color.White, modifier = Modifier.size(22.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(aspect.label + if (zoom != 1f) " %.1fx".format(zoom) else "", color = Color.White, fontSize = 12.sp)
+                                }
+                            }
+                            CtlIcon(Icons.Rounded.Headphones, if (act.audioOnly) "Show video" else "Audio only",
+                                tint = if (act.audioOnly) MaterialTheme.colorScheme.primary else Color.White) {
+                                act.switchAudioOnly(!act.audioOnly); interaction++
+                                toast = if (act.audioOnly) "Audio only · keeps playing in the background" else "Video on"
+                            }
+                            if (com.nymbrows.browser.ui.pipAvailable) CtlIcon(Icons.Rounded.PictureInPictureAlt, "Picture-in-picture") { act.enterPip() }
+                        }
+                    }
+                }
+            }
+
+            // ---- options sheet (⋮)
+            AnimatedVisibility(showOptions && !inPip, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)).clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) { showOptions = false }) {
+                    OptionsSheet(act, p, tracks, speed, repeat, Modifier.align(Alignment.BottomCenter),
+                        onSpeed = { sp -> speed = sp; p.setPlaybackSpeed(sp); toast = "Speed ${fmtSpeed(sp)}" },
+                        onRepeat = { m -> repeat = m; p.repeatMode = m },
+                        onMessage = { toast = it },
+                        onDownload = { showOptions = false; dlOffer = act.currentOffer() },
+                        onClose = { showOptions = false })
+                }
+            }
+            // ---- download sheet (same as the browser's)
+            AnimatedVisibility(dlOffer != null && !inPip, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)).clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) { dlOffer = null }) {
+                    var last by remember { mutableStateOf(dlOffer) }
+                    dlOffer?.let { last = it }
+                    last?.let { o ->
+                        Box(Modifier.align(Alignment.BottomCenter).widthIn(max = 640.dp).fillMaxWidth().heightIn(max = 640.dp)
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
+                            .padding(8.dp).clip(RoundedCornerShape(28.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
+                            .clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) {}
+                            .padding(top = 12.dp, bottom = 10.dp)) {
+                            com.nymbrows.browser.ui.DownloadSheetContent(o, onClose = { dlOffer = null },
+                                ensurePermission = { r -> act.ensureStorage(r) },
+                                onQueued = { m -> android.widget.Toast.makeText(act, m, android.widget.Toast.LENGTH_SHORT).show() })
                         }
                     }
                 }
@@ -708,137 +829,142 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    /** ⋮ menu: Download, playback speed, background play, and (in portrait) audio track / subtitles. */
+    /**
+     * ⋮ options sheet (v1.5.3, NymBrows design): subtitles, quality, speed, repeat, sleep timer,
+     * background play and Download, each as one labelled row of chips / a switch.
+     */
     @Composable
-    private fun MoreMenu(act: PlayerActivity, p: ExoPlayer, tracks: Tracks, speed: Float, wide: Boolean, onSpeed: (Float) -> Unit, onMessage: (String) -> Unit) {
-        var open by remember { mutableStateOf(false) }
-        var page by remember { mutableIntStateOf(0) } // 0 main, 1 speed, 2 audio, 3 subtitles
+    private fun OptionsSheet(
+        act: PlayerActivity, p: ExoPlayer, tracks: Tracks, speed: Float, repeat: Int, modifier: Modifier,
+        onSpeed: (Float) -> Unit, onRepeat: (Int) -> Unit, onMessage: (String) -> Unit, onDownload: () -> Unit, onClose: () -> Unit,
+    ) {
+        val cs = MaterialTheme.colorScheme
         val st = NymApp.get(act).settings
-        Box {
-            CtlIcon(Icons.Rounded.MoreVert, "More options") { page = 0; open = true }
-            DropdownMenu(open, { open = false }) {
-                when (page) {
-                    0 -> {
-                        if (act.downloadable) DropdownMenuItem(text = { Text(if (act.currentAudio != null) "Download (video + audio)" else "Download") },
-                            leadingIcon = { Icon(Icons.Rounded.Download, null) }, onClick = { open = false; act.downloadCurrent() })
-                        DropdownMenuItem(text = { Text("Playback speed · ${if (speed == 1f) "Normal" else fmtSpeed(speed)}") },
-                            leadingIcon = { Icon(Icons.Rounded.Speed, null) }, onClick = { page = 1 })
-                        if (!wide) {
-                            if (tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.sumOf { g -> (0 until g.length).count { g.isTrackSupported(it) } } > 1)
-                                DropdownMenuItem(text = { Text("Audio track") }, leadingIcon = { Icon(Icons.Rounded.Audiotrack, null) }, onClick = { page = 2 })
-                            if (tracks.groups.any { it.type == C.TRACK_TYPE_TEXT })
-                                DropdownMenuItem(text = { Text("Subtitles") }, leadingIcon = { Icon(Icons.Rounded.ClosedCaption, null) }, onClick = { page = 3 })
-                        }
-                        DropdownMenuItem(text = { Text(if (st.backgroundPlay) "Background play: on" else "Background play: off") },
-                            leadingIcon = { Icon(Icons.Rounded.Headphones, null) }, onClick = {
-                                st.backgroundPlay = !st.backgroundPlay; open = false
-                                onMessage(if (st.backgroundPlay) "Keeps playing in background" else "Pauses in background")
-                            })
+        var sleepChoice by remember { mutableIntStateOf(if (act.sleepAtEnd) -1 else 0) }
+        Column(
+            modifier.widthIn(max = 640.dp).fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
+                .padding(8.dp).clip(RoundedCornerShape(28.dp)).background(Color(0xF2141418))
+                .clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) {}
+                .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.8f).dp)
+                .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(34.dp).clip(CircleShape).background(cs.primary.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Tune, null, tint = cs.primary, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(10.dp))
+                Text("Playback options", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                CtlIcon(Icons.Rounded.Close, "Close", size = 20.dp) { onClose() }
+            }
+            Spacer(Modifier.height(6.dp))
+
+            // Subtitles
+            val textOpts = trackOptions(tracks, C.TRACK_TYPE_TEXT)
+            val textOff = p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) || textOpts.none { it.selected }
+            OptRow(Icons.Rounded.ClosedCaption, "Subtitles", if (textOpts.isEmpty()) "None in this video" else if (textOff) "Off" else textOpts.firstOrNull { it.selected }?.label ?: "On") {
+                if (textOpts.isNotEmpty()) {
+                    Chip("Off", textOff) {
+                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build(); onMessage("Subtitles off")
                     }
-                    1 -> listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f).forEach { sp ->
-                        DropdownMenuItem(text = { Text(if (sp == 1f) "Normal" else fmtSpeed(sp)) }, onClick = { onSpeed(sp); open = false },
-                            trailingIcon = { if (sp == speed) Icon(Icons.Rounded.Check, null) })
-                    }
-                    else -> {
-                        val type = if (page == 2) C.TRACK_TYPE_AUDIO else C.TRACK_TYPE_TEXT
-                        if (type == C.TRACK_TYPE_TEXT) DropdownMenuItem(text = { Text("Off") }, onClick = {
-                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-                            open = false; onMessage("Subtitles off")
-                        })
-                        tracks.groups.filter { it.type == type }.forEach { g ->
-                            (0 until g.length).filter { g.isTrackSupported(it) }.forEach { i ->
-                                val f = g.getTrackFormat(i)
-                                val label = f.label ?: f.language?.let { runCatching { java.util.Locale.forLanguageTag(it).displayName }.getOrNull() }?.takeIf { it.isNotBlank() } ?: "Track ${i + 1}"
-                                DropdownMenuItem(text = { Text(label) }, trailingIcon = { if (g.isTrackSelected(i)) Icon(Icons.Rounded.Check, null) }, onClick = {
-                                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(type, false)
-                                        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
-                                    open = false; onMessage(label)
-                                })
-                            }
-                        }
-                    }
+                    textOpts.forEach { o -> Chip(o.label, o.selected && !textOff) {
+                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .setOverrideForType(TrackSelectionOverride(o.group!!.mediaTrackGroup, o.index)).build(); onMessage(o.label)
+                    } }
+                }
+            }
+            // Audio track (only when there is a choice)
+            val audioOpts = trackOptions(tracks, C.TRACK_TYPE_AUDIO)
+            if (audioOpts.size > 1) OptRow(Icons.Rounded.Audiotrack, "Audio track", audioOpts.firstOrNull { it.selected }?.label ?: "") {
+                audioOpts.forEach { o -> Chip(o.label, o.selected) {
+                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                        .setOverrideForType(TrackSelectionOverride(o.group!!.mediaTrackGroup, o.index)).build(); onMessage(o.label)
+                } }
+            }
+            // Quality: the stream's own heights, else the page's alternative files
+            val vGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+            val heights = vGroups.flatMap { g -> (0 until g.length).filter { g.isTrackSupported(it) }.map { i -> Triple(g, i, g.getTrackFormat(i)) } }
+                .filter { it.third.height > 0 }.groupBy { minOf(it.third.height, if (it.third.width > 0) it.third.width else it.third.height) }
+                .mapValues { (_, l) -> l.maxBy { it.third.bitrate } }.toSortedMap(compareByDescending { it })
+            val overridden = p.trackSelectionParameters.overrides.keys.any { it.type == C.TRACK_TYPE_VIDEO }
+            val curH = act.vSize.let { v -> if (v.height > 0) minOf(v.height, if (v.width > 0) v.width else v.height) else 0 }
+            OptRow(Icons.Rounded.HighQuality, "Quality", if (heights.size > 1 && !overridden) "Auto · ${curH}p" else if (curH > 0) "${curH}p" else "") {
+                if (heights.size > 1) {
+                    Chip("Auto", !overridden) { p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO).build(); onMessage("Quality: Auto") }
+                    heights.forEach { (h, t) -> Chip("${h}p", overridden && t.first.isTrackSelected(t.second)) {
+                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setOverrideForType(TrackSelectionOverride(t.first.mediaTrackGroup, t.second)).build()
+                        onMessage("Quality: ${h}p")
+                    } }
+                } else if (act.sources.size > 1) {
+                    act.sources.forEach { (label, url) -> Chip(label, url == act.currentUrl) { act.switchSource(url); onMessage("Quality: $label") } }
+                } else if (curH > 0) Chip("${curH}p", true) {}
+            }
+            // Speed
+            OptRow(Icons.Rounded.Speed, "Playback speed", if (speed == 1f) "Normal" else fmtSpeed(speed)) {
+                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f).forEach { sp -> Chip(if (sp == 1f) "1x" else fmtSpeed(sp), sp == speed) { onSpeed(sp) } }
+            }
+            // Repeat
+            OptRow(Icons.Rounded.Repeat, "Repeat", when (repeat) { Player.REPEAT_MODE_ONE -> "This video"; Player.REPEAT_MODE_ALL -> "All"; else -> "Off" }) {
+                Chip("Off", repeat == Player.REPEAT_MODE_OFF) { onRepeat(Player.REPEAT_MODE_OFF) }
+                Chip("One", repeat == Player.REPEAT_MODE_ONE) { onRepeat(Player.REPEAT_MODE_ONE); onMessage("Repeat this video") }
+                if (act.queueSize > 1) Chip("All", repeat == Player.REPEAT_MODE_ALL) { onRepeat(Player.REPEAT_MODE_ALL) }
+            }
+            // Sleep timer
+            val left = if (act.sleepAt > 0) ((act.sleepAt - System.currentTimeMillis()) / 60_000L + 1).coerceAtLeast(1) else 0
+            OptRow(Icons.Rounded.Bedtime, "Sleep timer", when { act.sleepAtEnd -> "End of video"; act.sleepAt > 0 -> "$left min left"; else -> "Off" }) {
+                Chip("Off", act.sleepAt == 0L && !act.sleepAtEnd) { sleepChoice = 0; act.setSleep(0, false); onMessage("Sleep timer off") }
+                listOf(15, 30, 45, 60).forEach { m -> Chip("$m min", act.sleepAt > 0 && sleepChoice == m) { sleepChoice = m; act.setSleep(m, false); onMessage("Pauses in $m min") } }
+                Chip("End of video", act.sleepAtEnd) { sleepChoice = -1; act.setSleep(0, true); onMessage("Pauses at the end of this video") }
+            }
+            // Background play
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Headphones, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Background play", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text("Keep the sound going with the screen off or in another app", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+                }
+                Switch(st.backgroundPlay, { st.backgroundPlay = it; onMessage(if (it) "Keeps playing in background" else "Pauses in background") })
+            }
+            if (act.downloadable) {
+                Spacer(Modifier.height(6.dp))
+                Button(onClick = onDownload, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) {
+                    Icon(Icons.Rounded.Download, null); Spacer(Modifier.width(8.dp)); Text("Download", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
     }
 
-    /** Quality: HLS/DASH video tracks when the stream has several, otherwise the page's alternative sources. */
-    @Composable
-    private fun QualityMenu(act: PlayerActivity, p: ExoPlayer, tracks: Tracks, onPicked: (String) -> Unit) {
-        val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
-        val trackOpts = videoGroups.flatMap { g ->
-            (0 until g.length).filter { g.isTrackSupported(it) }.map { i ->
-                val f = g.getTrackFormat(i)
-                val label = buildString {
-                    if (f.height > 0) append("${f.height}p") else append("Track ${i + 1}")
-                    if (f.bitrate > 0) append(" · %.1f Mbps".format(f.bitrate / 1_000_000f))
-                }
-                TrackOption(label, g, i, g.isTrackSelected(i))
-            }
-        }.sortedByDescending { it.group?.getTrackFormat(it.index)?.height ?: 0 }
-        val useTracks = trackOpts.size > 1
-        val srcs = act.sources
-        if (!useTracks && srcs.size < 2) return
-        var open by remember { mutableStateOf(false) }
-        val overridden = p.trackSelectionParameters.overrides.keys.any { it.type == C.TRACK_TYPE_VIDEO }
-        Box {
-            CtlIcon(Icons.Rounded.HighQuality, "Quality") { open = true }
-            DropdownMenu(open, { open = false }) {
-                if (useTracks) {
-                    DropdownMenuItem(text = { Text("Auto") }, trailingIcon = { if (!overridden) Icon(Icons.Rounded.Check, null) }, onClick = {
-                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO).build()
-                        open = false; onPicked("Quality: Auto")
-                    })
-                    trackOpts.forEach { o ->
-                        DropdownMenuItem(text = { Text(o.label) }, trailingIcon = { if (overridden && o.selected) Icon(Icons.Rounded.Check, null) }, onClick = {
-                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                                .setOverrideForType(TrackSelectionOverride(o.group!!.mediaTrackGroup, o.index)).build()
-                            open = false; onPicked("Quality: ${o.label.substringBefore(" ·")}")
-                        })
-                    }
-                } else {
-                    srcs.forEach { (label, url) ->
-                        DropdownMenuItem(text = { Text(label) }, trailingIcon = { if (url == act.currentUrl) Icon(Icons.Rounded.Check, null) }, onClick = {
-                            act.switchSource(url); open = false; onPicked("Quality: $label")
-                        })
-                    }
-                }
-            }
+    private fun trackOptions(tracks: Tracks, type: Int): List<TrackOption> = tracks.groups.filter { it.type == type }.flatMap { g ->
+        (0 until g.length).filter { g.isTrackSupported(it) }.map { i ->
+            val f = g.getTrackFormat(i)
+            val lang = f.language?.let { runCatching { java.util.Locale.forLanguageTag(it).displayName }.getOrNull() }?.takeIf { it.isNotBlank() }
+            TrackOption(f.label ?: lang ?: "Track ${i + 1}", g, i, g.isTrackSelected(i))
         }
     }
 
-    /** Audio-track or subtitle picker; hidden when there's nothing to choose. */
     @Composable
-    private fun TrackMenu(p: ExoPlayer, tracks: Tracks, type: Int, icon: ImageVector, title: String, onPicked: (String) -> Unit) {
-        val opts = tracks.groups.filter { it.type == type }.flatMap { g ->
-            (0 until g.length).filter { g.isTrackSupported(it) }.map { i ->
-                val f = g.getTrackFormat(i)
-                val lang = f.language?.let { runCatching { java.util.Locale.forLanguageTag(it).displayName }.getOrNull() }?.takeIf { it.isNotBlank() }
-                TrackOption(f.label ?: lang ?: "Track ${i + 1}", g, i, g.isTrackSelected(i))
+    private fun OptRow(icon: ImageVector, title: String, value: String, chips: @Composable RowScope.() -> Unit) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(12.dp))
+                Text(title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                Text(value, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp, maxLines = 1)
             }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth().horizontalScroll(androidx.compose.foundation.rememberScrollState()).padding(start = 32.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), content = chips)
         }
-        val isText = type == C.TRACK_TYPE_TEXT
-        if (opts.isEmpty() || (!isText && opts.size < 2)) return
-        val textOff = isText && (p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) || opts.none { it.selected })
-        var open by remember { mutableStateOf(false) }
-        Box {
-            CtlIcon(if (isText && textOff) Icons.Rounded.ClosedCaptionDisabled else icon, title) { open = true }
-            DropdownMenu(open, { open = false }) {
-                Text(title, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-                if (isText) DropdownMenuItem(text = { Text("Off") }, trailingIcon = { if (textOff) Icon(Icons.Rounded.Check, null) }, onClick = {
-                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-                    open = false; onPicked("Subtitles off")
-                })
-                opts.forEach { o ->
-                    DropdownMenuItem(text = { Text(o.label) }, trailingIcon = { if (o.selected && !textOff) Icon(Icons.Rounded.Check, null) }, onClick = {
-                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                            .setTrackTypeDisabled(type, false)
-                            .setOverrideForType(TrackSelectionOverride(o.group!!.mediaTrackGroup, o.index)).build()
-                        open = false; onPicked(o.label)
-                    })
-                }
-            }
-        }
+    }
+
+    @Composable
+    private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
+        val cs = MaterialTheme.colorScheme
+        Text(label, color = if (selected) cs.onPrimary else Color.White, fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.clip(RoundedCornerShape(50)).background(if (selected) cs.primary else Color.White.copy(alpha = 0.09f))
+                .clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp))
     }
 }
 

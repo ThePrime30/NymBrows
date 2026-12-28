@@ -167,12 +167,17 @@ class Settings(context: Context) {
     private val _homeMark = Pref("home_mark", true)
     /** Show the "N" logo mark on the home page (the NymBrows wordmark has its own switch). */
     var showHomeMark: Boolean get() = _homeMark.get(); set(v) = _homeMark.set(v)
-    private val _pillX = Pref("video_pill_x", -1f)
-    private val _pillY = Pref("video_pill_y", -1f)
+    // v1.5.3: new keys (new default spot); YouTube keeps its own position (docked top-right by default).
+    private val _pillX = Pref("video_pill_x153", -1f)
+    private val _pillY = Pref("video_pill_y153", -1f)
+    private val _ytPillX = Pref("video_pill_yt_x", -1f)
+    private val _ytPillY = Pref("video_pill_yt_y", -1f)
     /** Floating video pill position as fractions of the free area (-1 = default spot). */
     var videoPillX: Float get() = _pillX.get(); set(v) = _pillX.set(v)
     var videoPillY: Float get() = _pillY.get(); set(v) = _pillY.set(v)
-    fun resetVideoPill() { videoPillX = -1f; videoPillY = -1f }
+    var ytPillX: Float get() = _ytPillX.get(); set(v) = _ytPillX.set(v)
+    var ytPillY: Float get() = _ytPillY.get(); set(v) = _ytPillY.set(v)
+    fun resetVideoPill() { videoPillX = -1f; videoPillY = -1f; ytPillX = -1f; ytPillY = -1f }
 
     private val _nightWeb = Pref("night_web", false)
     var webNightMode: Boolean get() = _nightWeb.get(); set(v) = _nightWeb.set(v)
@@ -233,8 +238,29 @@ class Settings(context: Context) {
     var backgroundPlay: Boolean get() = _bgPlay.get(); set(v) = _bgPlay.set(v)
     private val _videoBar = Pref("video_toolbar", true)
     var videoToolbar: Boolean get() = _videoBar.get(); set(v) = _videoBar.set(v)
-    private val _parallel = Pref("dl_parallel", 4)
+    // v1.5.3: new key so everyone gets the new default of 8 parallel HLS segments.
+    private val _parallel = Pref("dl_parallel_v153", 8)
     var hlsParallel: Int get() = _parallel.get(); set(v) = _parallel.set(v)
+    private val _fileConns = Pref("dl_file_connections", 8)
+    /** Parallel HTTP Range connections for a direct file download (1 = single connection). */
+    var fileConnections: Int get() = _fileConns.get(); set(v) = _fileConns.set(v)
+    private val _dlTree = Pref("dl_tree_uri", "")
+    /** Save-location chosen with the system folder picker (SAF tree URI); "" = Download/NymBrows. */
+    var downloadTreeUri: String get() = _dlTree.get(); set(v) = _dlTree.set(v)
+    private val _dlPrivate = Pref("dl_private", false)
+    /** Download sheet: save into the private Playlist (Data Vault) instead of the Files location. */
+    var downloadPrivate: Boolean get() = _dlPrivate.get(); set(v) = _dlPrivate.set(v)
+    private val _dlAddPl = Pref("dl_add_playlist", false)
+    var downloadAddToPlaylist: Boolean get() = _dlAddPl.get(); set(v) = _dlAddPl.set(v)
+    private val _adSkipOff = Pref("video_ad_skip_off", "")
+    /** Sites (hosts) where pre-roll video-ad skipping is switched off from the shield panel. */
+    var videoAdSkipOffHosts: Set<String>
+        get() = _adSkipOff.get().split('\n').filter { it.isNotBlank() }.toSet()
+        set(v) = _adSkipOff.set(v.joinToString("\n"))
+    fun isVideoAdSkipOn(host: String?): Boolean = host == null || host !in videoAdSkipOffHosts
+    fun setVideoAdSkip(host: String, on: Boolean) {
+        val s = videoAdSkipOffHosts.toMutableSet(); if (on) s.remove(host) else s.add(host); videoAdSkipOffHosts = s
+    }
 
     // Privacy
     private val _fp = Pref("fingerprint_protect", true)

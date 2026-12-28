@@ -283,8 +283,10 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
             Section("Media & player", Icons.Rounded.SmartDisplay) {
                 SwitchRow("Video toolbar", "Playlist · Download · Float · Fullscreen buttons while a video plays", s.videoToolbar) { s.videoToolbar = it }
                 SwitchRow("Background play", "Keep audio playing in the NymBrows player with the screen off or in another app", s.backgroundPlay) { s.backgroundPlay = it }
-                Label("Parallel connections for stream downloads · ${s.hlsParallel}")
-                Slider(s.hlsParallel.toFloat(), { s.hlsParallel = it.roundToInt().coerceIn(1, 8) }, valueRange = 1f..8f, steps = 6)
+                Label("Connections per file download · ${s.fileConnections}")
+                Slider(s.fileConnections.toFloat(), { s.fileConnections = it.roundToInt().coerceIn(1, 16) }, valueRange = 1f..16f, steps = 14)
+                Label("Parallel segments for stream (HLS) downloads · ${s.hlsParallel}")
+                Slider(s.hlsParallel.toFloat(), { s.hlsParallel = it.roundToInt().coerceIn(1, 16) }, valueRange = 1f..16f, steps = 14)
             }
 
             Section("Userscripts", Icons.Rounded.Code) {

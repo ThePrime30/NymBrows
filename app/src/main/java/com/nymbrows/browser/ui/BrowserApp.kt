@@ -102,6 +102,7 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
             c.customView != null -> c.exitFullscreen()
             c.selectionTr != null -> c.selectionTr = null
             c.qualitySheetPlaylist != null -> c.qualitySheetPlaylist = null
+            c.downloadOffer != null -> c.downloadOffer = null
             c.pickerActive -> { c.pickerActive = false; c.current?.webView?.evaluateJavascript("window.__nymPick&&window.__nymPick.close()", null) }
             c.reader != null -> c.reader = null
             editing -> editing = false
@@ -132,7 +133,7 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
     }
     val barProgress = remember { barAnim.asState() }
 
-    val anyPanel = editing || showTabs || showMenu || showShield || showTranslate || c.qualitySheetPlaylist != null || c.findActive || c.selectionTr != null
+    val anyPanel = editing || showTabs || showMenu || showShield || showTranslate || c.qualitySheetPlaylist != null || c.downloadOffer != null || c.findActive || c.selectionTr != null
     var blurHold by remember { mutableStateOf(false) }
     LaunchedEffect(anyPanel) { if (anyPanel) blurHold = true else { delay(450); blurHold = false } }
     val blurSource = blurSupported && (LocalGlass.current.style != GlassStyle.CLEAR || anyPanel || blurHold)
@@ -243,6 +244,15 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
             var mode by remember { mutableStateOf(false) }
             c.qualitySheetPlaylist?.let { mode = it }
             QualitySheet(c, mode, onClose = { c.qualitySheetPlaylist = null })
+        }
+        // v1.5.3: one video, the one on screen
+        GlassSheet(c.downloadOffer != null, haze, onDismiss = { c.downloadOffer = null }) {
+            var last by remember { mutableStateOf(c.downloadOffer) }
+            c.downloadOffer?.let { last = it }
+            last?.let { o ->
+                DownloadSheetContent(o, onClose = { c.downloadOffer = null },
+                    ensurePermission = { retry -> c.activity.ensureStoragePermission(retry) }, onQueued = { c.show(it) })
+            }
         }
 
         // first run: optional, one-tap Telegram invite (nothing is sent or collected)

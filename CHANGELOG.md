@@ -2,6 +2,44 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
+## [1.5.3] - 2026-12-29 (versionCode 9)
+### Fixed
+- Instagram / Facebook reels: Download, Save to Playlist, Float and Fullscreen now use the video that is on screen.
+  At the moment of the tap NymBrows measures every `<video>` and picks the one with the largest visible area (at
+  least 50 % visible, not hidden or covered), preferring one that is playing and moving. Its file is taken from
+  what feeds that exact element (its own MediaSource, including streamed and copied responses) or, failing that,
+  from a unique match of the reel's Meta asset id and duration, never from "the newest file fetched" (which was
+  usually the next, preloaded reel). Audio is paired by the same asset id. If it can't be told for sure, NymBrows
+  says "Couldn't detect this video, play it for a second and try again". The cached video is reset on every
+  reel / page change.
+- Instagram reel → player opens the exact reel on screen and starts from the page's current position.
+- YouTube pause needed several taps: nothing NymBrows injects calls `play()` / `load()` or seeks a content video any
+  more; the ad scriptlet only touches the player that is in its ad state (and restores it exactly); the error
+  watchdog only reloads for an error that stays visible while nothing plays; the page-fullscreen helper no longer
+  calls `play()`. A guard on YouTube refuses any `play()` on a video the user just paused until the user touches
+  the page again. YouTube's own long press (2x speed) is no longer taken by NymBrows' video menu.
+- The video pill only takes touches inside its own bounds. On YouTube it shows Float and Fullscreen only and docks
+  top-right, clear of the video's centre (its own remembered position). On Instagram / Facebook it is compact and
+  sits on the right above the like / comment column and the bottom bar. The new default applies once to everyone.
+- The player opens inside NymBrows' own task (one card in Recents). Back returns to the page; a player that floated
+  (picture-in-picture) returns to the browser when closed or expanded. A new video replaces a floating one.
+### Added
+- New download sheet: the one video on screen with a frame and its duration, an editable title (the file name),
+  qualities as radio rows (resolution label, size, dimensions, bitrate, codec; video + audio first, audio only
+  last), Files (Download/NymBrows or any folder you pick) or Private (inside NymBrows, behind the Data Vault),
+  Add to Playlist, and one Download button. The player's ⋮ › Download opens the same sheet.
+- Player options sheet (⋮): subtitles, quality chips from the stream (2160p…), playback speed, repeat (off / one),
+  sleep timer (15 / 30 / 45 / 60 min or end of video), background play and Download. New bottom row: touch lock,
+  rotate, rotation lock, aspect (Fit / Fill / Zoom), audio only and picture-in-picture.
+- Pre-roll video-ad skipping on other video sites (with Aggressive blocking, never on YouTube or sign-in sites):
+  VAST / VMAP ad tags, IMA ad requests and common video-ad servers are blocked, and a light script presses a
+  visible "Skip ad" in an ad player or ends a short recognised ad. It never touches a paused video or a video
+  outside an ad player. Switch per site in the shield panel ("Skip video ads").
+- Faster downloads: direct files download over up to 16 parallel HTTP Range connections (default 8, Settings ›
+  Media & player), straight into one file, with pause / resume per part; single connection when a server does not
+  allow ranges or refuses parallel requests. HLS downloads use 8 parallel segments by default (1–16). One shared
+  HTTP/2 connection pool and 256 KB buffers; progress updates 4 times a second.
+
 ## [1.5.2] - 2026-12-28 (versionCode 8)
 ### Fixed
 - YouTube "Something went wrong. Refresh or try again later": NymBrows sent a Chrome user agent that did not match
