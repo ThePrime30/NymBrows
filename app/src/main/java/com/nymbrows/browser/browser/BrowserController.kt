@@ -1,0 +1,1471 @@
+package com.nymbrows.browser.browser
+
+import com.nymbrows.browser.ui.isRedirectCompat
+import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.os.Message
+import android.print.PrintAttributes
+import android.print.PrintManager
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.MimeTypeMap
+import android.webkit.PermissionRequest
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.webkit.WebViewDatabase
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.nymbrows.browser.MainActivity
+import com.nymbrows.browser.NymApp
+import com.nymbrows.browser.R
+import com.nymbrows.browser.core.AdBlocker
+import com.nymbrows.browser.core.AuthHosts
+import com.nymbrows.browser.core.MediaProbe
+import com.nymbrows.browser.player.PlayerActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import com.nymbrows.browser.core.DownloadRecord
+import com.nymbrows.browser.core.Favicons
+import com.nymbrows.browser.core.Scripts
+import com.nymbrows.browser.core.UrlUtil
+import com.nymbrows.browser.core.Scripts14
+import com.nymbrows.browser.core.Translator
+import com.nymbrows.browser.core.Langs
+import com.nymbrows.browser.download.DlTask
+import com.nymbrows.browser.download.DownloadEngine
+import com.nymbrows.browser.download.Hls
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.Locale
+
+data class LinkMenu(val linkUrl: String?, val imageUrl: String?, val linkText: String? = null, val video: VideoInfo? = null)
+
+/** Text picked in the selection menu and its translation (null while loading). */
+data class SelectionTranslation(val text: String, val result: String? = null, val error: String? = null, val provider: String? = null, val detected: String? = null)
+
+sealed class SitePermission(val origin: String) {
+    class Geo(origin: String, val callback: GeolocationPermissions.Callback) : SitePermission(origin)
+    class Media(origin: String, val request: PermissionRequest) : SitePermission(origin)
+}
+
+data class ReaderContent(val title: String, val site: String, val html: String, val baseUrl: String)
+
+/** Owns all tabs and their WebViews. Lives as long as the activity (config changes are handled in-place). */
+@android.annotation.SuppressLint("RequiresFeature") // every webkit feature call is behind multiProfile / docStartSupported checks
+class BrowserController(val activity: MainActivity) {
+    private val app = NymApp.get(activity)
+    val settings = app.settings
+    private val main = Handler(Looper.getMainLooper())
+
+    val tabs = mutableStateListOf<BrowserTab>()
+    var currentId by mutableStateOf(-1L)
+    val current: BrowserTab? get() = tabs.firstOrNull { it.id == currentId }
+
+    var barsVisible by mutableStateOf(true)
+    var customView by mutableStateOf<View?>(null)
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    var pendingPip = false
+    var linkMenu by mutableStateOf<LinkMenu?>(null)
+    var permissionPrompt by mutableStateOf<SitePermission?>(null)
+    var reader by mutableStateOf<ReaderContent?>(null)
+    var findActive by mutableStateOf(false)
+    var findMatches by mutableIntStateOf(0)
+    var findOrdinal by mutableIntStateOf(0)
+    var toast by mutableStateOf<String?>(null)
+    var selectionTr by mutableStateOf<SelectionTranslation?>(null)
+    /** Quality sheet: null = closed, otherwise true when the choice saves to the Playlist. */
+    var qualitySheetPlaylist by mutableStateOf<Boolean?>(null)
+    var pickerActive by mutableStateOf(false)
+    /** Screen the UI should open (e.g. "DOWNLOADS" from the download notification). */
+    var pendingScreen by mutableStateOf<String?>(null)
+
+    var fileCallback: ValueCallback<Array<Uri>>? = null
+
+    private var nextId = 1L
+    private val failedHttpsHosts = HashSet<String>()
+
+    /** Stock-Chrome user agent (no "; wv", no "Version/4.0", real Chrome major): see [com.nymbrows.browser.core.UserAgents]. */
+    private val defaultUa: String by lazy { com.nymbrows.browser.core.UserAgents.mobile(activity) }
+
+    // ---------------------------------------------------------------- v1.5 state
+    /** True while a page scrolls and "Pause blur while scrolling" is on (bars draw a tint instead of blur). */
+    val scrolling = mutableStateOf(false)
+    private val scrollIdle = Runnable { scrolling.value = false }
+    private val markScrolling: () -> Unit = {
+        if (!scrolling.value) scrolling.value = true
+        main.removeCallbacks(scrollIdle); main.postDelayed(scrollIdle, 180)
+    }
+
+    /** ⋯ › Hide bars: hides the whole floating bottom bar (persists across tabs until restored). */
+    fun hideBars() { settings.barsHidden = true; if (findActive) closeFind() }
+    fun restoreBars() { settings.barsHidden = false; barsVisible = true }
+
+    /** Opens the Google sign-in in the device's own browser (Custom Tab) after Google refused this one. */
+    fun signInViaSystem(tab: BrowserTab? = current) {
+        val t = tab ?: return
+        val target = t.lastGoogleUrl ?: t.url ?: return
+        if (!ExternalLinks.openInSystemCustomTab(activity, target)) show("No other browser with Custom Tabs is installed")
+    }
+
+    /** Pauses background tabs' WebViews (unless they play media) and keeps only the visible tab pre-rastered. */
+    private fun activateTab(active: BrowserTab?) {
+        tabs.forEach { t ->
+            val wv = t.webView ?: return@forEach
+            if (t === active) {
+                wv.onResume()
+                runCatching { wv.settings.offscreenPreRaster = true }
+            } else {
+                runCatching { wv.settings.offscreenPreRaster = false }
+                // Pause only tabs that are not playing any audio/video (checked on the page itself).
+                if (t.playingVideo == null && !t.showHome) wv.evaluateJavascript(MEDIA_PLAYING_JS) { r ->
+                    if (r != "true" && t.id != currentId && t.webView === wv) wv.onPause()
+                }
+            }
+        }
+    }
+
+    /**
+     * App left the screen. JS timers are deliberately NOT paused globally (WebView.pauseTimers is process-wide:
+     * it would stall web music players in the background and the login Custom Tab).
+     */
+    fun onStopApp() {}
+    fun onStartApp() {
+        tabs.firstNotNullOfOrNull { it.webView }?.resumeTimers()
+        activateTab(current)
+    }
+
+    private val multiProfile: Boolean by lazy {
+        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }.getOrDefault(false)
+    }
+    val incognitoIsolated: Boolean get() = multiProfile
+
+    // ---------------------------------------------------------------- tabs
+
+    fun newTab(url: String? = null, incognito: Boolean = false, foreground: Boolean = true, parent: Long? = null): BrowserTab {
+        val tab = BrowserTab(nextId++, incognito, parent)
+        tab.desktopMode = settings.desktopByDefault
+        val idx = if (parent != null) (tabs.indexOfFirst { it.id == parent } + 1).coerceIn(0, tabs.size) else tabs.size
+        tabs.add(idx, tab)
+        if (url != null) {
+            tab.showHome = false
+            tab.url = url
+            tab.title = UrlUtil.display(url)
+            if (foreground) { ensureWebView(tab); load(tab, url) } else tab.pendingUrl = url
+        }
+        if (foreground) select(tab.id)
+        saveSession()
+        return tab
+    }
+
+    fun select(id: Long) {
+        current?.captureThumbnail()
+        currentId = id
+        val t = current ?: return
+        if (t.pendingUrl != null) {
+            ensureWebView(t)
+            val u = t.pendingUrl!!; t.pendingUrl = null
+            load(t, u)
+        }
+        barsVisible = true
+        if (findActive) closeFind()
+        activateTab(t)
+    }
+
+    fun closeTab(id: Long) {
+        val idx = tabs.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val tab = tabs[idx]
+        tabs.removeAt(idx)
+        destroy(tab)
+        if (currentId == id) {
+            val parent = tab.parentId?.let { p -> tabs.firstOrNull { it.id == p } }
+            when {
+                parent != null -> select(parent.id)
+                tabs.isNotEmpty() -> select(tabs[(idx - 1).coerceAtLeast(0)].id)
+                else -> newTab()
+            }
+        }
+        if (tab.incognito && tabs.none { it.incognito }) clearIncognito()
+        saveSession()
+    }
+
+    fun closeAll(incognitoOnly: Boolean = false) {
+        val victims = tabs.filter { !incognitoOnly || it.incognito }
+        victims.forEach { tabs.remove(it); destroy(it) }
+        if (victims.any { it.incognito }) clearIncognito()
+        if (tabs.isEmpty()) newTab() else if (current == null) select(tabs.last().id)
+        saveSession()
+    }
+
+    private fun destroy(tab: BrowserTab) {
+        tab.webView?.let { wv ->
+            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+            wv.stopLoading(); wv.onScroll = null
+            wv.destroy()
+        }
+        tab.webView = null
+    }
+
+    private fun clearIncognito() {
+        if (multiProfile) {
+            main.postDelayed({ runCatching { ProfileStore.getInstance().deleteProfile(INCOGNITO_PROFILE) } }, 500)
+        }
+    }
+
+    fun saveSession() {
+        if (!settings.restoreTabs) { settings.savedSession = ""; return }
+        val arr = JSONArray()
+        var cur = 0
+        tabs.filter { !it.incognito }.forEachIndexed { i, t ->
+            if (t.id == currentId) cur = i
+            val u = if (t.showHome) null else (t.url ?: t.pendingUrl)
+            arr.put(JSONObject().put("url", u ?: "").put("title", t.title))
+        }
+        settings.savedSession = JSONObject().put("tabs", arr).put("current", cur).toString()
+    }
+
+    fun restoreSession(): Boolean {
+        if (!settings.restoreTabs) return false
+        val raw = settings.savedSession
+        if (raw.isBlank()) return false
+        return runCatching {
+            val o = JSONObject(raw)
+            val arr = o.getJSONArray("tabs")
+            if (arr.length() == 0) return false
+            val created = ArrayList<BrowserTab>()
+            for (i in 0 until arr.length()) {
+                val t = arr.getJSONObject(i)
+                val u = t.optString("url")
+                val tab = BrowserTab(nextId++, false)
+                tab.desktopMode = settings.desktopByDefault
+                if (u.isNotBlank()) {
+                    tab.showHome = false; tab.url = u; tab.pendingUrl = u
+                    tab.title = t.optString("title").ifBlank { UrlUtil.display(u) }
+                }
+                tabs.add(tab); created.add(tab)
+            }
+            select(created[o.optInt("current", 0).coerceIn(0, created.lastIndex)].id)
+            true
+        }.getOrDefault(false)
+    }
+
+    // ---------------------------------------------------------------- navigation
+
+    fun submit(input: String) {
+        val tab = current ?: newTab()
+        val url = UrlUtil.toUrl(input, settings)
+        if (url.isBlank()) return
+        ensureWebView(tab)
+        load(tab, url)
+    }
+
+    fun load(tab: BrowserTab, url: String) {
+        val wv = ensureWebView(tab)
+        tab.showHome = false
+        tab.url = url
+        barsVisible = true
+        wv.loadUrl(url, extraHeaders())
+    }
+
+    private fun extraHeaders(): Map<String, String> =
+        if (settings.doNotTrack) mapOf("DNT" to "1", "Sec-GPC" to "1") else emptyMap()
+
+    fun goBack(): Boolean {
+        val t = current ?: return false
+        val wv = t.webView
+        if (!t.showHome && wv != null && wv.canGoBack()) { wv.goBack(); return true }
+        if (!t.showHome && t.parentId == null) { t.showHome = true; t.homeViaBack = true; t.title = "New tab"; return true }
+        // Home opened with the Home button: Back returns to the page.
+        if (t.showHome && !t.homeViaBack && wv != null && t.url != null) { t.showHome = false; t.title = wv.title ?: t.title; return true }
+        if (t.parentId != null && tabs.any { it.id == t.parentId }) { closeTab(t.id); return true }
+        return false
+    }
+
+    fun goForward() {
+        val t = current ?: return
+        if (t.showHome && t.webView != null && t.url != null) { t.showHome = false; return }
+        t.webView?.takeIf { it.canGoForward() }?.goForward()
+    }
+
+    fun reload() { current?.webView?.reload() }
+    fun stop() { current?.webView?.stopLoading() }
+    fun goHome() { current?.let { it.showHome = true; it.homeViaBack = false; it.title = "New tab" } }
+
+    // ---------------------------------------------------------------- WebView setup
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun ensureWebView(tab: BrowserTab): NymWebView {
+        tab.webView?.let { return it }
+        val wv = NymWebView(activity)
+        if (tab.incognito && multiProfile) {
+            runCatching {
+                ProfileStore.getInstance().getOrCreateProfile(INCOGNITO_PROFILE)
+                WebViewCompat.setProfile(wv, INCOGNITO_PROFILE)
+            }
+        }
+        wv.layoutParams = android.view.ViewGroup.LayoutParams(-1, -1)
+        wv.isFocusable = true; wv.isFocusableInTouchMode = true
+        tab.webView = wv
+        applySettings(tab)
+        wv.webViewClient = Client(tab)
+        wv.webChromeClient = Chrome(tab)
+        wv.addJavascriptInterface(JsBridge(tab, this), "NymBridge")
+        wv.setDownloadListener { url, ua, cd, mime, _ -> startDownload(url, ua, cd, mime, tab) }
+        tab.onMediaAdded = { probeMedia(tab, it) }
+        wv.setFindListener { ordinal, matches, _ -> findOrdinal = ordinal; findMatches = matches }
+        applyScrollSettings(tab)
+        if (tab.id != currentId) { runCatching { wv.settings.offscreenPreRaster = false } } else runCatching { wv.settings.offscreenPreRaster = true }
+        wv.setOnLongClickListener { handleLongPress(wv) }
+        wv.onTranslateSelection = { mode ->
+            wv.evaluateJavascript(Scripts14.SELECTION) { r ->
+                val text = runCatching { JSONArray("[$r]").getString(0) }.getOrDefault("").trim()
+                runCatching { mode.finish() }
+                if (text.isNotBlank()) translateSelection(text)
+            }
+        }
+        installScripts(tab)
+        return wv
+    }
+
+    private val docStartSupported: Boolean by lazy {
+        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)
+    }
+
+    private fun ytShieldOn() = settings.shieldDisabledHosts.none { it == "youtube.com" || it.endsWith(".youtube.com") }
+
+    /**
+     * (Re)registers the document-start scripts for a tab: DNT, the YouTube ad scriptlet and the
+     * pop-up / click-jacking guard. Called on WebView creation and whenever settings or shields change.
+     */
+    fun installScripts(tab: BrowserTab) {
+        val wv = tab.webView ?: return
+        tab.scriptHandlers.forEach { runCatching { it.remove() } }
+        tab.scriptHandlers.clear()
+        if (!docStartSupported) return
+        runCatching {
+            // Every injected script is wrapped in a guard so it never runs on sign-in pages (Google, X, Facebook, Apple…).
+            val g = AuthHosts::guard
+            if (settings.doNotTrack) tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts.DNT), setOf("*")))
+            tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts14.VIDEO_WATCH), setOf("*")))
+            if (settings.fingerprintProtection)
+                tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts14.fingerprint(settings.shieldDisabledHosts)), setOf("*")))
+            if (settings.adBlock && settings.aggressiveBlocking) {
+                if (ytShieldOn()) tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, Scripts.YOUTUBE_ADBLOCK,
+                    setOf("https://youtube.com", "https://*.youtube.com")))
+                tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*")))
+            }
+        }
+    }
+
+    /** Fallback for WebViews without document-start scripts: inject as early as the page lets us. */
+    private fun injectEarlyFallback(view: WebView, tab: BrowserTab) {
+        if (docStartSupported) return
+        if (AuthHosts.isSignIn(tab.pageUrl)) return
+        view.evaluateJavascript(Scripts14.VIDEO_WATCH, null)
+        if (settings.fingerprintProtection) view.evaluateJavascript(Scripts14.fingerprint(settings.shieldDisabledHosts), null)
+        if (!tab.shieldOn || !settings.adBlock || !settings.aggressiveBlocking) return
+        val host = tab.pageHost ?: return
+        if (host == "youtube.com" || host.endsWith(".youtube.com")) view.evaluateJavascript(Scripts.YOUTUBE_ADBLOCK, null)
+        view.evaluateJavascript(Scripts.antiPopup(settings.shieldDisabledHosts), null)
+    }
+
+    /** Same-site check used by the pop-up guard ("example.co.uk" style suffixes roughly handled). */
+    private fun siteOf(url: String?): String? {
+        val h = UrlUtil.host(url)?.lowercase() ?: return null
+        val p = h.split('.')
+        return if (p.size > 2 && p[p.size - 2].length <= 3) p.takeLast(3).joinToString(".") else p.takeLast(2).joinToString(".")
+    }
+
+    private var lastPopupToast = 0L
+    fun notifyPopupBlocked() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPopupToast > 4000) { lastPopupToast = now; show("Pop-up blocked") }
+        current?.let { it.blockedAds++ }
+        settings.totalBlocked = settings.totalBlocked + 1
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun applySettings(tab: BrowserTab) {
+        val wv = tab.webView ?: return
+        val s = wv.settings
+        s.javaScriptEnabled = settings.javaScript
+        s.domStorageEnabled = true
+        s.setSupportZoom(true)
+        s.builtInZoomControls = true
+        s.displayZoomControls = false
+        s.mediaPlaybackRequiresUserGesture = true
+        s.setSupportMultipleWindows(true)
+        s.javaScriptCanOpenWindowsAutomatically = false
+        s.allowFileAccess = false
+        s.allowContentAccess = true
+        s.setGeolocationEnabled(true)
+        s.textZoom = settings.textZoom
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        s.loadWithOverviewMode = true
+        s.useWideViewPort = true
+        com.nymbrows.browser.core.UserAgents.apply(activity, s, tab.desktopMode)
+        if (tab.incognito) {
+            s.cacheMode = WebSettings.LOAD_NO_CACHE
+            @Suppress("DEPRECATION") s.saveFormData = false
+        } else s.cacheMode = WebSettings.LOAD_DEFAULT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) s.safeBrowsingEnabled = true
+        applyCookies(tab)
+    }
+
+    fun applyCookies(tab: BrowserTab) {
+        val wv = tab.webView ?: return
+        val cm = cookieManagerFor(tab)
+        cm.setAcceptCookie(!settings.blockAllCookies)
+        // Sign-in pages (Google, X, Facebook, Apple…) need third-party cookies for their OAuth hops.
+        val auth = AuthHosts.isSignIn(tab.pageUrl) || AuthHosts.allowsPopups(tab.pageHost)
+        cm.setAcceptThirdPartyCookies(wv, !settings.blockAllCookies && (auth || (!settings.blockThirdPartyCookies && !tab.incognito)))
+    }
+
+    private fun cookieManagerFor(tab: BrowserTab): CookieManager =
+        if (tab.incognito && multiProfile) runCatching { ProfileStore.getInstance().getOrCreateProfile(INCOGNITO_PROFILE).cookieManager }
+            .getOrDefault(CookieManager.getInstance())
+        else CookieManager.getInstance()
+
+    fun applySettingsAll() {
+        tabs.forEach { applySettings(it); installScripts(it) }
+    }
+
+    fun applyScrollSettingsAll() { tabs.forEach { applyScrollSettings(it) } }
+
+    /**
+     * Wires the scroll-driven features of a tab's WebView. With "Hide toolbar on scroll" off (default)
+     * no scroll listener exists at all, so scrolling never touches app state. When on, the listener only
+     * flips [barsVisible] (rarely, with hysteresis); the bars animate themselves, the WebView never moves.
+     */
+    fun applyScrollSettings(tab: BrowserTab) {
+        val wv = tab.webView ?: return
+        wv.onScrollActivity = if (settings.pauseBlurOnScroll) markScrolling else null
+        wv.onPullRefresh = if (settings.pullToRefresh) ({ if (tab.id == currentId && !tab.showHome) wv.reload() }) else null
+        val density = activity.resources.displayMetrics.density
+        val threshold = (28 * density).toInt()
+        val topZone = (56 * density).toInt()
+        var acc = 0
+        var lastFlip = 0L
+        wv.onScroll = scroll@{ dy, y ->
+            if (!(settings.hideBarsOnScroll || tab.fixedBottom) || tab.id != currentId || customView != null) return@scroll
+            if (y <= topZone) { acc = 0; if (!barsVisible) { barsVisible = true; lastFlip = SystemClock.uptimeMillis() }; return@scroll }
+            if (dy == 0) return@scroll
+            if ((dy > 0) != (acc > 0)) acc = 0
+            acc += dy
+            val now = SystemClock.uptimeMillis()
+            if (now - lastFlip < 280) return@scroll
+            if (acc > threshold && barsVisible) { barsVisible = false; acc = 0; lastFlip = now }
+            else if (acc < -threshold && !barsVisible) { barsVisible = true; acc = 0; lastFlip = now }
+        }
+    }
+
+    fun toggleDesktop() {
+        val t = current ?: return
+        t.desktopMode = !t.desktopMode
+        applySettings(t)
+        t.webView?.reload()
+    }
+
+    fun toggleNight() {
+        settings.webNightMode = !settings.webNightMode
+        tabs.forEach { t ->
+            applySettings(t)
+            t.webView?.evaluateJavascript(if (settings.webNightMode) Scripts.NIGHT_ON else Scripts.NIGHT_OFF, null)
+        }
+    }
+
+    fun toggleShield() {
+        val t = current ?: return
+        val host = t.pageHost ?: return
+        val on = !settings.isShieldOn(host)
+        settings.setShield(host, on)
+        t.shieldOn = on
+        tabs.forEach { installScripts(it) }
+        t.webView?.reload()
+    }
+
+    // ---------------------------------------------------------------- features
+
+    fun startFind() { findActive = true; findMatches = 0; findOrdinal = 0 }
+    fun find(q: String) { current?.webView?.findAllAsync(q) }
+    fun findNext(forward: Boolean) { current?.webView?.findNext(forward) }
+    fun closeFind() { findActive = false; current?.webView?.clearMatches() }
+
+    // ---------------------------------------------------------------- translation
+
+    /** Translates the page in place (or bilingual) into [target]. */
+    fun translatePage(tab: BrowserTab? = current, target: String = settings.translateTarget, bilingual: Boolean = settings.translateBilingual) {
+        val t = tab ?: return
+        val wv = t.webView ?: return
+        if (t.showHome) return
+        if (AuthHosts.isSignIn(t.url)) { show("Sign-in pages aren't translated"); return }
+        if (!settings.javaScript) { show("Turn on JavaScript to translate pages"); return }
+        t.trTarget = target; t.trPhase = TrPhase.TRANSLATING; t.trDone = 0; t.trTotal = 0
+        t.trShowingOriginal = false; t.trError = null; t.trBarHidden = false; t.trOfferDismissed = true
+        wv.evaluateJavascript(Scripts14.translator(target, bilingual), null)
+    }
+
+    fun showOriginal(tab: BrowserTab? = current, original: Boolean) {
+        val t = tab ?: return
+        t.webView?.evaluateJavascript("window.__nymTr&&window.__nymTr.show(${!original})", null)
+        t.trShowingOriginal = original
+    }
+
+    fun stopTranslate(tab: BrowserTab? = current) {
+        val t = tab ?: return
+        t.webView?.evaluateJavascript("window.__nymTr&&window.__nymTr.stop()", null)
+        t.trPhase = TrPhase.NONE; t.trShowingOriginal = false
+    }
+
+    internal fun translateBatch(tab: BrowserTab, id: Int, texts: List<String>, src: String?) {
+        val target = tab.trTarget.ifBlank { settings.translateTarget }
+        val wv = tab.webView ?: return
+        uiScope.launch {
+            try {
+                val r = Translator.translate(activity, texts, src, target)
+                wv.evaluateJavascript("window.__nymTr&&window.__nymTr.done($id,${JSONArray(r.texts)})", null)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                wv.evaluateJavascript("window.__nymTr&&window.__nymTr.fail($id,${JSONObject.quote(e.message ?: "error")})", null)
+            }
+        }
+    }
+
+    internal fun translateState(tab: BrowserTab, done: Int, total: Int, errors: Int, msg: String) {
+        if (tab.trPhase == TrPhase.NONE) return
+        tab.trDone = done; tab.trTotal = total
+        tab.trPhase = when {
+            total > 0 && errors >= total -> TrPhase.ERROR
+            total == 0 && errors > 0 -> TrPhase.ERROR
+            done >= total -> TrPhase.DONE
+            else -> TrPhase.TRANSLATING
+        }
+        tab.trError = if (tab.trPhase == TrPhase.ERROR) msg.ifBlank { "No translation service answered" } else null
+    }
+
+    fun translateSelection(text: String) {
+        val t = text.take(5000)
+        selectionTr = SelectionTranslation(t)
+        uiScope.launch {
+            selectionTr = try {
+                val r = Translator.translate(activity, listOf(t), null, settings.translateTarget)
+                SelectionTranslation(t, r.texts.firstOrNull() ?: "", null, r.provider.label, r.detected)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                SelectionTranslation(t, null, e.message ?: "Translation failed")
+            }
+        }
+    }
+
+    private fun sameLang(a: String?, b: String?) = a != null && b != null && a.substringBefore('-').equals(b.substringBefore('-'), true)
+
+    /** After load: learn the page language, auto-translate if the user asked for it on this site / language. */
+    private fun afterLoadTranslate(tab: BrowserTab, view: WebView) {
+        if (!settings.javaScript) return
+        if (AuthHosts.isSignIn(view.url)) return
+        view.evaluateJavascript("(document.documentElement.lang||'')") { r ->
+            val lang = runCatching { JSONArray("[$r]").getString(0) }.getOrDefault("").trim().lowercase().substringBefore('_').ifBlank { null }
+            tab.pageLang = lang?.let { if (it.startsWith("zh")) (if (it.contains("tw") || it.contains("hant") || it.contains("hk")) "zh-TW" else "zh") else it.substringBefore('-') }
+            if (tab.trPhase != TrPhase.NONE) return@evaluateJavascript
+            val host = tab.pageHost ?: return@evaluateJavascript
+            if (host in settings.translateNeverSites) return@evaluateJavascript
+            val target = settings.translateTarget
+            val auto = settings.translateAutoSites.any { host == it || host.endsWith(".$it") } ||
+                (tab.pageLang != null && !sameLang(tab.pageLang, target) && tab.pageLang in settings.translateAutoLangs)
+            if (auto && !sameLang(tab.pageLang, target)) translatePage(tab, target)
+        }
+    }
+
+    fun setAutoTranslateSite(host: String, on: Boolean) {
+        val s = settings.translateAutoSites.toMutableSet(); if (on) s.add(host) else s.remove(host); settings.translateAutoSites = s
+    }
+    fun setAutoTranslateLang(lang: String, on: Boolean) {
+        val s = settings.translateAutoLangs.toMutableSet(); if (on) s.add(lang) else s.remove(lang); settings.translateAutoLangs = s
+    }
+    fun neverTranslateSite(host: String) {
+        settings.translateNeverSites = settings.translateNeverSites + host
+        current?.trOfferDismissed = true
+    }
+
+    // ---------------------------------------------------------------- element picker / user rules
+
+    fun startPicker() {
+        val wv = current?.webView ?: return
+        pickerActive = true
+        val bottom = ((PIECE_BOTTOM_DP + 30))
+        wv.evaluateJavascript("window.__nymPickBottom=$bottom;" + Scripts14.PICKER, null)
+        show("Tap the element to hide")
+    }
+
+    internal fun blockElement(tab: BrowserTab, selector: String) {
+        pickerActive = false
+        val host = tab.pageHost ?: return
+        settings.addCustomFilter("$host##$selector")
+        AdBlocker.setUserRules(settings.customFilters)
+        show("Element hidden on $host · edit in Settings › Custom filters")
+    }
+
+    fun reloadUserRules() {
+        AdBlocker.setUserRules(settings.customFilters)
+        tabs.forEach { t -> t.webView?.let { wv -> if (!t.showHome) wv.evaluateJavascript(Scripts14.userCss(AdBlocker.userCssFor(t.pageHost)), null) } }
+    }
+
+    fun share() {
+        val t = current ?: return
+        val u = t.url ?: return
+        val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, u).putExtra(Intent.EXTRA_SUBJECT, t.title)
+        activity.startActivity(Intent.createChooser(i, "Share link"))
+    }
+
+    fun print() {
+        val t = current ?: return
+        val wv = t.webView ?: return
+        val pm = activity.getSystemService(Context.PRINT_SERVICE) as PrintManager
+        val name = t.title.ifBlank { "NymBrows page" }
+        pm.print(name, wv.createPrintDocumentAdapter(name), PrintAttributes.Builder().build())
+    }
+
+    fun addToHomeScreen() {
+        val t = current ?: return
+        val u = t.url ?: return
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(activity)) { show("Launcher doesn't support shortcuts"); return }
+        val icon = t.faviconBitmap?.let { IconCompat.createWithBitmap(scaleIcon(it)) } ?: IconCompat.createWithResource(activity, R.mipmap.ic_launcher_obsidian)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(u), activity, MainActivity::class.java)
+        val info = ShortcutInfoCompat.Builder(activity, "nb_" + u.hashCode())
+            .setShortLabel(t.title.ifBlank { UrlUtil.display(u) }.take(24))
+            .setIcon(icon).setIntent(intent).build()
+        ShortcutManagerCompat.requestPinShortcut(activity, info, null)
+    }
+
+    private fun scaleIcon(b: Bitmap): Bitmap {
+        val size = 192
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(out)
+        c.drawColor(android.graphics.Color.WHITE)
+        val inner = (size * 0.62f).toInt()
+        val off = (size - inner) / 2f
+        c.drawBitmap(Bitmap.createScaledBitmap(b, inner, inner, true), off, off, null)
+        return out
+    }
+
+    fun openReader() {
+        val t = current ?: return
+        val wv = t.webView ?: return
+        wv.evaluateJavascript(Scripts.READER_EXTRACT) { res ->
+            runCatching {
+                val jsonStr = JSONArray("[$res]").getString(0)
+                val o = JSONObject(jsonStr)
+                val html = o.optString("html")
+                if (html.length < 200) show("Reader view isn't available for this page")
+                else reader = ReaderContent(o.optString("title"), o.optString("site"), html, t.url ?: "")
+            }.onFailure { show("Reader view isn't available for this page") }
+        }
+    }
+
+    fun floatVideo() {
+        val wv = current?.webView ?: return
+        if (customView != null) { activity.enterPip(); return }
+        pendingPip = true
+        wv.evaluateJavascript(Scripts.VIDEO_FULLSCREEN) { r ->
+            if (r?.contains("none") == true) { pendingPip = false; show("No video found on this page") }
+            else main.postDelayed({ if (pendingPip && customView == null) { pendingPip = false; activity.enterPip() } }, 1200)
+        }
+    }
+
+    fun scanMedia() { current?.webView?.evaluateJavascript(Scripts.MEDIA_SCAN, null) }
+
+    fun copy(text: String) {
+        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("link", text))
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) show("Copied")
+    }
+
+    fun show(msg: String) { main.post { Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show() } }
+
+    fun clearData(history: Boolean, cookies: Boolean, cache: Boolean) {
+        if (history) {
+            app.history.clear()
+            tabs.forEach { it.webView?.clearHistory() }
+            WebViewDatabase.getInstance(activity).clearHttpAuthUsernamePassword()
+            @Suppress("DEPRECATION") WebViewDatabase.getInstance(activity).clearFormData()
+        }
+        if (cookies) {
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+            WebStorage.getInstance().deleteAllData()
+            GeolocationPermissions.getInstance().clearAll()
+        }
+        if (cache) {
+            (tabs.firstNotNullOfOrNull { it.webView } ?: WebView(activity).also { w -> main.post { w.destroy() } }).clearCache(true)
+            activity.cacheDir.deleteRecursively()
+        }
+        show("Browsing data cleared")
+    }
+
+    // ---------------------------------------------------------------- downloads
+
+    fun startDownload(url: String, userAgent: String?, contentDisposition: String?, mime: String?, tab: BrowserTab? = current): Long? {
+        if (url.startsWith("blob:") || url.startsWith("data:")) { show("This file is generated by the page and can't be downloaded directly"); return null }
+        if (!activity.ensureStoragePermission { startDownload(url, userAgent, contentDisposition, mime, tab) }) return null
+        return runCatching {
+            val guessedMime = mime?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl(url)) ?: mime
+            val name = URLUtil.guessFileName(url, contentDisposition, guessedMime)
+            val req = DownloadManager.Request(Uri.parse(url))
+                .setTitle(name)
+                .setDescription(UrlUtil.host(url) ?: "")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            if (!guessedMime.isNullOrBlank()) req.setMimeType(guessedMime)
+            req.addRequestHeader("User-Agent", userAgent ?: defaultUa)
+            if (tab?.incognito != true) CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
+            tab?.url?.let { req.addRequestHeader("Referer", it) }
+            val dm = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val dmId = dm.enqueue(req)
+            if (tab?.incognito != true) app.downloads.add(DownloadRecord(System.nanoTime(), dmId, name, url, guessedMime ?: "", System.currentTimeMillis()))
+            show("Downloading $name")
+            dmId
+        }.onFailure { show("Download failed: ${it.message}") }.getOrNull()
+    }
+
+    // ---------------------------------------------------------------- media bar / player
+
+    /** Download shown in the floating media bar (one at a time; the newest wins). */
+    var barDownload by mutableStateOf<BarDownload?>(null)
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val probeLimit = Semaphore(2)
+    private var barJob: Job? = null
+
+    /** Downloads a detected media file and follows its progress in the media bar. */
+    fun downloadMedia(item: MediaItem, tab: BrowserTab? = current) {
+        val mime = tab?.mediaMeta?.get(item.url)?.mime
+        val id = startDownload(item.url, null, null, mime, tab) ?: return
+        val name = URLUtil.guessFileName(item.url, null, mime)
+        barJob?.cancel()
+        barDownload = BarDownload(id, name, 0, tab?.mediaMeta?.get(item.url)?.size ?: -1, DownloadManager.STATUS_PENDING, item.kind)
+        barJob = uiScope.launch {
+            val dm = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            while (isActive) {
+                val st = withContext(Dispatchers.IO) {
+                    runCatching {
+                        dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
+                            if (!c.moveToFirst()) null
+                            else Triple(c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
+                                c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
+                                c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)))
+                        }
+                    }.getOrNull()
+                }
+                if (st == null) { barDownload = null; break }
+                val cur = barDownload ?: break
+                barDownload = cur.copy(done = st.second, total = if (st.third > 0) st.third else cur.total, status = st.first)
+                if (st.first == DownloadManager.STATUS_SUCCESSFUL) { delay(6000); if (barDownload?.dmId == id) barDownload = null; break }
+                if (st.first == DownloadManager.STATUS_FAILED) { delay(4000); if (barDownload?.dmId == id) barDownload = null; break }
+                delay(500)
+            }
+        }
+    }
+
+    fun dismissBarDownload() { barJob?.cancel(); barDownload = null }
+
+    /** Learns size / type of a detected media file once, with a HEAD (or 1-byte range GET) request. */
+    private fun probeMedia(tab: BrowserTab, item: MediaItem) {
+        if (tab.mediaMeta.containsKey(item.url)) return
+        if (item.kind == "hls") { tab.mediaMeta[item.url] = MediaMeta(); probeHls(tab, item); return }
+        tab.mediaMeta[item.url] = MediaMeta()
+        val ua = defaultUa
+        val cookie = if (tab.incognito) null else runCatching { CookieManager.getInstance().getCookie(item.url) }.getOrNull()
+        val referer = tab.url
+        uiScope.launch {
+            val meta = withContext(Dispatchers.IO) { probeLimit.withPermit { MediaProbe.probe(item.url, ua, cookie, referer) } }
+            if (tab.media.any { it.url == item.url }) tab.mediaMeta[item.url] = meta
+        }
+    }
+
+    /** Opens the built-in player. [sources] = other qualities of the same media (label to url). */
+    fun openPlayer(url: String, title: String?, sources: List<Pair<String, String>> = emptyList(), tab: BrowserTab? = current, positionMs: Long = 0, pip: Boolean = false) {
+        val i = Intent(activity, PlayerActivity::class.java)
+            .putExtra(PlayerActivity.EXTRA_POSITION, positionMs)
+            .putExtra(PlayerActivity.EXTRA_START_PIP, pip)
+            .putExtra(PlayerActivity.EXTRA_URL, url)
+            .putExtra(PlayerActivity.EXTRA_TITLE, title ?: URLUtil.guessFileName(url, null, null))
+            .putExtra(PlayerActivity.EXTRA_UA, defaultUa)
+        if (url.startsWith("http")) {
+            tab?.url?.let { i.putExtra(PlayerActivity.EXTRA_REFERER, it) }
+            if (tab?.incognito != true) runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.let { i.putExtra(PlayerActivity.EXTRA_COOKIE, it) }
+        } else i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (sources.size > 1) {
+            i.putExtra(PlayerActivity.EXTRA_SOURCE_LABELS, sources.map { it.first }.toTypedArray())
+            i.putExtra(PlayerActivity.EXTRA_SOURCE_URLS, sources.map { it.second }.toTypedArray())
+        }
+        runCatching { activity.startActivity(i) }.onFailure { show("Couldn't open the player") }
+    }
+
+    /** Plays a finished download from DownloadManager in the built-in player. */
+    fun playDownload(dmId: Long, title: String) {
+        val dm = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val uri = runCatching { dm.getUriForDownloadedFile(dmId) }.getOrNull()
+        if (uri == null) { show("The file isn't ready yet"); return }
+        openPlayer(uri.toString(), title, tab = null)
+    }
+
+    // ---------------------------------------------------------------- media detection / video toolbar / downloads
+
+    private fun normalizeMediaUrl(u: String): String {
+        if (!u.contains("bytestart=") && !u.contains("byteend=")) return u
+        var r = u.replace(Regex("[&?](bytestart|byteend)=\\d+"), "")
+        if (!r.contains('?') && r.contains('&')) r = r.replaceFirst('&', '?')
+        return r
+    }
+
+    private fun knownVariant(tab: BrowserTab, url: String) =
+        tab.hlsVariants.values.any { l -> l.any { it.url == url || it.audioUrl == url } }
+
+    /** Adds a detected media file (dedupes HLS variant / audio playlists that belong to a master already listed). */
+    fun addDetected(tab: BrowserTab, item: MediaItem) {
+        if (item.url.startsWith("blob:") || item.url.startsWith("data:")) return
+        if (item.kind == "hls" && knownVariant(tab, item.url)) return
+        // Segments of an HLS / DASH stream are not separate videos.
+        if (item.kind != "hls" && tab.media.any { it.kind == "hls" } && SEGMENT_RE.containsMatchIn(item.url.substringBefore('?'))) return
+        tab.addMedia(item)
+    }
+
+    private fun mediaHeaders(tab: BrowserTab?, url: String): Triple<String, String?, String?> {
+        val cookie = if (tab?.incognito == true) null else runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        return Triple(defaultUa, tab?.url, cookie)
+    }
+
+    /** Reads an HLS playlist once: a master lists its qualities, a media playlist its duration. */
+    private fun probeHls(tab: BrowserTab, item: MediaItem) {
+        val (ua, ref, cookie) = mediaHeaders(tab, item.url)
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                probeLimit.withPermit {
+                    runCatching {
+                        val http = com.nymbrows.browser.core.Net.get(activity)
+                        fun get(u: String): String {
+                            val b = okhttp3.Request.Builder().url(u).header("User-Agent", ua)
+                            ref?.let { b.header("Referer", it) }; cookie?.let { b.header("Cookie", it) }
+                            return http.newCall(b.build()).execute().use { r -> if (!r.isSuccessful) error("HTTP ${r.code}"); r.body?.string() ?: "" }
+                        }
+                        val text = get(item.url)
+                        if (Hls.isMaster(text)) {
+                            val vs = Hls.parseMaster(text, item.url)
+                            val dur = vs.lastOrNull()?.let { v -> runCatching { Hls.parseMedia(get(v.url), v.url) }.getOrNull() }
+                            Triple(vs, dur?.duration ?: 0.0, dur?.drm == true)
+                        } else {
+                            val m = Hls.parseMedia(text, item.url)
+                            Triple(emptyList(), m.duration, m.drm || m.live)
+                        }
+                    }.getOrNull()
+                }
+            }
+            if (res == null) { tab.mediaMeta[item.url] = MediaMeta(done = true); return@launch }
+            val (vs, dur, bad) = res
+            if (bad) { tab.media.removeAll { it.url == item.url }; return@launch }
+            if (vs.isNotEmpty()) {
+                tab.hlsVariants[item.url] = vs
+                tab.media.removeAll { m -> m.url != item.url && vs.any { it.url == m.url || it.audioUrl == m.url } }
+            } else if (knownVariant(tab, item.url)) { tab.media.removeAll { it.url == item.url }; return@launch }
+            tab.hlsDuration[item.url] = dur
+            tab.mediaMeta[item.url] = MediaMeta(size = -1, mime = "application/x-mpegURL", done = true)
+        }
+    }
+
+    /** Media the playing video can be opened / downloaded from (best first). */
+    fun videoCandidates(tab: BrowserTab): List<MediaItem> {
+        val out = ArrayList<MediaItem>()
+        val v = tab.playingVideo
+        if (v != null && v.src.startsWith("http") && !EXCLUDED_MEDIA.containsMatchIn(v.src))
+            out.add(MediaItem(normalizeMediaUrl(v.src), if (HLS_EXT.containsMatchIn(v.src)) "hls" else "video", v.title))
+        tab.media.filter { it.kind == "hls" }.forEach { if (out.none { o -> o.url == it.url }) out.add(it) }
+        tab.media.filter { it.kind == "video" }.forEach { if (out.none { o -> o.url == it.url }) out.add(it) }
+        return out
+    }
+
+    fun isYouTubeTab(tab: BrowserTab?) = tab?.pageHost?.let { isYouTube(it) } == true
+
+    /** Video toolbar: open the playing video in the NymBrows player (fullscreen or picture-in-picture). */
+    fun videoToPlayer(pip: Boolean) {
+        val tab = current ?: return
+        val wv = tab.webView ?: return
+        val cands = if (isYouTubeTab(tab)) emptyList() else videoCandidates(tab)
+        if (cands.isEmpty()) {
+            // Stream the page protects or builds itself (YouTube, MSE): use the page's own player.
+            if (pip) floatVideo() else wv.evaluateJavascript(Scripts.VIDEO_FULLSCREEN, null)
+            return
+        }
+        wv.evaluateJavascript("window.__nymVideoState?window.__nymVideoState():'null'") { r ->
+            val info = parseVideo(r) ?: tab.playingVideo
+            val best = cands.first()
+            val pos = ((info?.time ?: 0.0) * 1000).toLong()
+            wv.evaluateJavascript("window.__nymVideoPause&&window.__nymVideoPause()", null)
+            val srcs = if (best.kind == "hls") emptyList() else mediaSources(tab, "video")
+            openPlayer(best.url, tab.title, srcs, tab, pos, pip)
+        }
+    }
+
+    private fun mediaSources(tab: BrowserTab, kind: String): List<Pair<String, String>> =
+        tab.media.filter { it.kind == kind }.mapIndexed { i, m -> (m.quality.ifBlank { com.nymbrows.browser.core.MediaProbe.qualityFromUrl(m.url) }.ifBlank { "Source ${i + 1}" }) to m.url }
+
+    fun openQualitySheet(playlist: Boolean) {
+        val tab = current ?: return
+        if (isYouTubeTab(tab)) { show("YouTube videos can't be downloaded"); return }
+        scanMedia()
+        qualitySheetPlaylist = playlist
+    }
+
+    fun loadHlsVariants(tab: BrowserTab, item: MediaItem) {
+        if (!tab.hlsVariants.containsKey(item.url) && tab.mediaMeta[item.url]?.done != true) probeHls(tab, item)
+    }
+
+    private fun cleanTitle(tab: BrowserTab?): String =
+        (tab?.title ?: "video").replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), " ").replace(Regex("\\s+"), " ").trim().take(60).ifBlank { "video" }
+
+    /** Starts a media download (direct file or HLS stream) in NymBrows' own download manager. */
+    fun enqueueMedia(tab: BrowserTab?, url: String, hls: Boolean, quality: String, audioUrl: String?, toPlaylist: Boolean, folder: String = "Saved") {
+        if (!toPlaylist && !activity.ensureStoragePermission { enqueueMedia(tab, url, hls, quality, audioUrl, toPlaylist, folder) }) return
+        val (ua, ref, cookie) = mediaHeaders(tab, url)
+        val ext = if (hls) "mp4" else url.substringBefore('?').substringAfterLast('.', "mp4").lowercase().takeIf { it.length in 2..4 } ?: "mp4"
+        val base = cleanTitle(tab) + if (quality.isNotBlank()) " ($quality)" else ""
+        val task = DlTask(System.nanoTime(), url, tab?.title ?: base, "$base.$ext", hls, quality, audioUrl, toPlaylist, folder,
+            ua, ref, cookie, tab?.url, mime = if (ext == "webm") "video/webm" else if (ext in listOf("mp3", "m4a", "aac", "opus", "ogg", "flac", "wav")) "audio/$ext" else "video/mp4")
+        DownloadEngine.enqueue(activity, task)
+        show(if (toPlaylist) "Saving to Playlist…" else "Downloading ${task.fileName}")
+    }
+
+    fun openMediaTask(t: DlTask) {
+        val uri = DownloadEngine.uriFor(activity, t) ?: run { show("File not found"); return }
+        if (t.mime.startsWith("video") || t.mime.startsWith("audio") || t.fileName.endsWith(".ts")) openPlayer(uri.toString(), t.title, tab = null)
+        else runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, t.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+            .onFailure { show("No app can open this file") }
+    }
+
+    fun shareMediaTask(t: DlTask) {
+        val uri = DownloadEngine.uriFor(activity, t) ?: run { show("File not found"); return }
+        runCatching {
+            activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(t.mime).putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share"))
+        }
+    }
+
+    // ---------------------------------------------------------------- long press
+
+    private fun handleLongPress(wv: WebView): Boolean {
+        val r = wv.hitTestResult
+        return when (r.type) {
+            WebView.HitTestResult.SRC_ANCHOR_TYPE -> { linkMenu = LinkMenu(r.extra, null); true }
+            WebView.HitTestResult.IMAGE_TYPE -> { linkMenu = LinkMenu(null, r.extra); true }
+            WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                val img = r.extra
+                val h = Handler(Looper.getMainLooper()) { m: Message ->
+                    linkMenu = LinkMenu(m.data.getString("url"), img, m.data.getString("title")); true
+                }
+                wv.requestFocusNodeHref(h.obtainMessage())
+                true
+            }
+            else -> {
+                val tab = tabs.firstOrNull { it.webView === wv }
+                if (tab != null && tab.touchOnVideo) {
+                    wv.evaluateJavascript("window.__nymLongVideo?window.__nymLongVideo():'null'") { r -> parseVideo(r)?.let { linkMenu = LinkMenu(null, null, null, it) } }
+                    true
+                } else false
+            }
+        }
+    }
+
+    private fun parseVideo(r: String?): VideoInfo? = runCatching {
+        val str = if (r != null && r.startsWith("\"")) JSONArray("[$r]").getString(0) else r
+        if (str == null || str == "null") return null
+        val o = JSONObject(str)
+        VideoInfo(o.optString("src"), o.optDouble("time", 0.0), o.optDouble("dur", 0.0), o.optInt("w"), o.optInt("h"), o.optString("title"), o.optString("page"))
+    }.getOrNull()
+
+    // ---------------------------------------------------------------- clients
+
+    private inner class Client(private val tab: BrowserTab) : WebViewClient() {
+
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            val url = request.url.toString()
+            if (request.isForMainFrame || !url.startsWith("http")) return null
+            if (tab.shieldOn && !AuthHosts.isSignIn(tab.pageUrl)) {
+                // YouTube serves its ads first-party, which host rules never block.
+                if (settings.adBlock && settings.aggressiveBlocking && tab.pageHost?.endsWith("youtube.com") == true && YT_AD_PATHS.containsMatchIn(url)) {
+                    main.post { tab.blockedAds++; tab.logBlock(url, false); settings.totalBlocked = settings.totalBlocked + 1 }
+                    return AdBlocker.emptyResponse()
+                }
+                val kind = AdBlocker.match(url, tab.pageHost, settings.adBlock, settings.trackerBlock)
+                if (kind != null) {
+                    main.post {
+                        if (kind == AdBlocker.Kind.AD) tab.blockedAds++ else tab.blockedTrackers++
+                        tab.logBlock(url, kind == AdBlocker.Kind.TRACKER)
+                        settings.totalBlocked = settings.totalBlocked + 1
+                    }
+                    return AdBlocker.emptyResponse()
+                }
+            }
+            if (settings.mediaDetection && MEDIA_EXT.containsMatchIn(url) && !EXCLUDED_MEDIA.containsMatchIn(url) && tab.pageHost?.let { isYouTube(it) } != true) {
+                val kind = when { HLS_EXT.containsMatchIn(url) -> "hls"; AUDIO_EXT.containsMatchIn(url) -> "audio"; else -> "video" }
+                val clean = normalizeMediaUrl(url)
+                main.post { addDetected(tab, MediaItem(clean, kind, tab.title)) }
+            }
+            return null
+        }
+
+        @Deprecated("API 23 only")
+        override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+            if (android.os.Build.VERSION.SDK_INT < 24) shouldOverrideUrlLoading(view, LegacyRequest(url)) else false
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val uri = request.url
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme == "http" || scheme == "https") {
+                val target = uri.toString()
+                // pop-up guard for windows opened from a link: the first page must belong to the link's site
+                tab.popupGuard?.let { guard ->
+                    if (request.isForMainFrame && !AuthHosts.allowsPopups(UrlUtil.host(target)) && !AuthHosts.isSignIn(target)) {
+                        val ts = siteOf(target)
+                        if (AdBlocker.isPopupOrAdHost(target) || (ts != guard.first && ts != guard.second)) {
+                            tab.popupGuard = null
+                            notifyPopupBlocked(); main.post { closeTab(tab.id) }; return true
+                        }
+                    }
+                }
+                if (request.isForMainFrame && tab.shieldOn && settings.adBlock && settings.aggressiveBlocking &&
+                    siteOf(target) != siteOf(tab.url) && AdBlocker.isPopupOrAdHost(target)) {
+                    notifyPopupBlocked()
+                    return true
+                }
+                // Tab another app opened for a login: an https link owned by an app (its OAuth callback) opens that app.
+                if (tab.openedByApp && request.isForMainFrame && view.url != null && siteOf(target) != siteOf(view.url) &&
+                    (request.isRedirectCompat() || !request.hasGesture()) && ExternalLinks.openAppLink(activity, target)) {
+                    main.post { handedOffToApp(tab) }
+                    return true
+                }
+                if (scheme == "http" && settings.httpsUpgrade && request.isForMainFrame) {
+                    val host = uri.host ?: return false
+                    if (host !in failedHttpsHosts && !isLocalHost(host)) {
+                        val https = uri.buildUpon().scheme("https").build().toString()
+                        tab.upgradedFrom = uri.toString()
+                        view.loadUrl(https, extraHeaders())
+                        return true
+                    }
+                }
+                return false
+            }
+            if (scheme == "about" || scheme == "data" || scheme == "blob" || scheme == "javascript") return false
+            // External app schemes: custom app callbacks (fb…://, twitterkit-…://, game schemes), intent:// with
+            // browser_fallback_url / Play Store fallback, market:, mailto:, tel: … (also reached via a server 302).
+            val automatic = request.isRedirectCompat() || !request.hasGesture() || AuthHosts.isSignIn(view.url)
+            ExternalLinks.open(activity, uri.toString(), { view.loadUrl(it, extraHeaders()) }) {
+                if (automatic && tab.openedByApp) main.post { handedOffToApp(tab) }
+            }
+            return true
+        }
+
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+            if (ExternalLinks.isExternalScheme(url)) {
+                view.stopLoading()
+                ExternalLinks.open(activity, url, { view.loadUrl(it, extraHeaders()) }) { if (tab.openedByApp) main.post { handedOffToApp(tab) } }
+                return
+            }
+            val host = UrlUtil.host(url)
+            tab.pageUrl = url
+            val authPage = AuthHosts.isSignIn(url) || AuthHosts.allowsPopups(host)
+            runCatching { view.settings.javaScriptCanOpenWindowsAutomatically = authPage }
+            applyCookies(tab)
+            tab.googleBlocked = AuthHosts.isGoogleRejected(url)
+            if (AuthHosts.isGoogleSignIn(url) && !tab.googleBlocked) tab.lastGoogleUrl = url
+            if (host != tab.pageHost) { tab.blockedAds = 0; tab.blockedTrackers = 0; tab.media.clear(); tab.mediaMeta.clear(); tab.hlsVariants.clear() }
+            tab.resetPageState()
+            if (tab.id == currentId) { pickerActive = false; if (qualitySheetPlaylist != null) qualitySheetPlaylist = null }
+            tab.pageHost = host
+            tab.shieldOn = settings.isShieldOn(host)
+            tab.url = url
+            tab.loading = true
+            tab.isSecure = url.startsWith("https://")
+            tab.favicon = favicon?.asImageBitmap()
+            if (tab.id == currentId) barsVisible = true
+            tab.popupGuard?.let { guard ->
+                val ts = siteOf(url)
+                if (url.startsWith("http") && !authPage && (AdBlocker.isPopupOrAdHost(url) || (ts != guard.first && ts != guard.second))) {
+                    tab.popupGuard = null; view.stopLoading(); notifyPopupBlocked(); main.post { closeTab(tab.id) }; return
+                }
+                if (url.startsWith("http")) tab.popupGuard = null
+            }
+            injectEarlyFallback(view, tab)
+            if (!upgradeMatches(url)) tab.upgradedFrom = null
+        }
+
+        private fun upgradeMatches(url: String) = tab.upgradedFrom?.let { url == it.replaceFirst("http://", "https://") } ?: false
+
+        override fun onPageCommitVisible(view: WebView, url: String) {
+            injectPageScripts(view)
+            injectLayoutScripts(view)
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            tab.loading = false
+            tab.progress = 100
+            tab.canGoBack = view.canGoBack(); tab.canGoForward = view.canGoForward()
+            injectPageScripts(view)
+            injectLayoutScripts(view)
+            main.postDelayed({ if (tab.webView === view) injectLayoutScripts(view) }, 1600)
+            afterLoadTranslate(tab, view)
+            runUserScripts(view)
+            if (AuthHosts.isGoogleSignIn(url)) checkGoogleBlocked(tab, view)
+            if (settings.mediaDetection) view.evaluateJavascript(Scripts.MEDIA_SCAN, null)
+            if (!tab.incognito && !tab.showHome) app.history.record(view.title ?: tab.title, url)
+            if (!tab.incognito) CookieManager.getInstance().flush()
+            if (tab.id == currentId) saveSession()
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+            if (tab.url != null && tab.url != url && !tab.loading) {
+                // Single-page-app navigation: re-check colours / bottom bar once the new view has rendered.
+                main.postDelayed({ if (tab.webView === view) injectLayoutScripts(view) }, 900)
+                tab.playingVideo = null
+            }
+            tab.url = url
+            tab.pageUrl = url
+            tab.canGoBack = view.canGoBack(); tab.canGoForward = view.canGoForward()
+            if (AuthHosts.isGoogleSignIn(url)) {
+                if (AuthHosts.isGoogleRejected(url)) tab.googleBlocked = true
+                main.postDelayed({ if (tab.webView === view) checkGoogleBlocked(tab, view) }, 1200)
+            } else if (tab.googleBlocked) tab.googleBlocked = false
+        }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+            if (!request.isForMainFrame) return
+            val failed = request.url.toString()
+            if (ExternalLinks.isExternalScheme(failed)) {
+                // A redirect to an app scheme that this WebView turned into ERR_UNKNOWN_URL_SCHEME.
+                if (view.canGoBack()) view.goBack() else view.stopLoading()
+                ExternalLinks.open(activity, failed, { view.loadUrl(it, extraHeaders()) }) { if (tab.openedByApp) main.post { handedOffToApp(tab) } }
+                return
+            }
+            val from = tab.upgradedFrom ?: return
+            val u = request.url.toString()
+            if (u == from.replaceFirst("http://", "https://")) {
+                Uri.parse(from).host?.let { failedHttpsHosts.add(it) }
+                tab.upgradedFrom = null
+                view.loadUrl(from, extraHeaders())
+            }
+        }
+
+        override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+            // Renderer crashed or was killed: rebuild this tab's WebView instead of crashing the app.
+            val url = tab.url
+            destroy(tab)
+            if (url != null && !tab.showHome) {
+                if (tab.id == currentId) { ensureWebView(tab); load(tab, url) } else tab.pendingUrl = url
+            }
+            show("Page crashed and was reloaded")
+            return true
+        }
+
+        override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, error: android.net.http.SslError) {
+            val from = tab.upgradedFrom
+            if (from != null && error.url == from.replaceFirst("http://", "https://")) {
+                Uri.parse(from).host?.let { failedHttpsHosts.add(it) }
+                tab.upgradedFrom = null
+                handler.cancel()
+                view.loadUrl(from, extraHeaders())
+                return
+            }
+            handler.cancel()
+            show("Blocked: this site's security certificate isn't valid")
+        }
+    }
+
+    private fun isLocalHost(h: String) = h == "localhost" || h.endsWith(".local") || Regex("^(10|127|192\\.168|172\\.(1[6-9]|2\\d|3[01]))\\.").containsMatchIn(h)
+
+    private fun injectPageScripts(view: WebView) {
+        val tab = tabs.firstOrNull { it.webView === view } ?: return
+        if (AuthHosts.isSignIn(view.url)) return
+        if (tab.shieldOn && settings.adBlock && settings.cosmeticFilter && AdBlocker.loaded) {
+            val host = UrlUtil.host(view.url) ?: tab.pageHost
+            view.evaluateJavascript(Scripts.cosmetic(AdBlocker.cssFor(host)), null)
+            view.evaluateJavascript(Scripts.COSMETIC_TOKENS, null)
+        }
+        if (settings.webNightMode) view.evaluateJavascript(Scripts.NIGHT_ON, null)
+        if (tab.shieldOn && settings.adBlock) {
+            val css = AdBlocker.userCssFor(UrlUtil.host(view.url) ?: tab.pageHost)
+            if (css.isNotBlank()) view.evaluateJavascript(Scripts14.userCss(css), null)
+        }
+    }
+
+    /** Page colour sampler + bottom spacer for the floating controls. */
+    private fun injectLayoutScripts(view: WebView) {
+        if (!settings.javaScript) return
+        if (AuthHosts.isSignIn(view.url)) return
+        view.evaluateJavascript(Scripts14.PAGE_COLORS, null)
+        run {
+            val navDp = (activity.window.decorView.rootWindowInsets?.let {
+                androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(it).getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom
+            } ?: 0) / activity.resources.displayMetrics.density
+            view.evaluateJavascript(Scripts14.spacer((PIECE_BOTTOM_DP + navDp).toInt()), null)
+        }
+    }
+
+    /** Simple userscripts: JSON list of {name, match, code, on}; match is a host suffix or "*". */
+    private fun runUserScripts(view: WebView) {
+        val raw = settings.userScripts
+        if (raw.length < 5) return
+        val host = UrlUtil.host(view.url) ?: return
+        if (AuthHosts.isSignIn(view.url)) return
+        runCatching {
+            val a = JSONArray(raw)
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                if (!o.optBoolean("on", true)) continue
+                val m = o.optString("match").trim().lowercase()
+                val hit = m == "*" || m.split(',').map { it.trim().removePrefix("*.") }.any { it.isNotEmpty() && (host == it || host.endsWith(".$it")) }
+                if (hit) view.evaluateJavascript("(function(){try{" + o.optString("code") + "\n}catch(e){console.error('NymBrows userscript',e)}})();", null)
+            }
+        }
+    }
+
+    private inner class Chrome(private val tab: BrowserTab) : WebChromeClient() {
+        override fun onProgressChanged(view: WebView, newProgress: Int) {
+            tab.progress = newProgress
+            tab.loading = newProgress < 100
+        }
+
+        override fun onReceivedTitle(view: WebView, title: String?) {
+            if (!title.isNullOrBlank()) {
+                tab.title = title
+                if (!tab.incognito) view.url?.let { app.history.updateTitle(it, title) }
+            }
+        }
+
+        override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
+            tab.faviconBitmap = icon
+            tab.favicon = icon?.asImageBitmap()
+            if (icon != null && !tab.incognito) Favicons.storeCaptured(view.url ?: tab.url, icon)
+        }
+
+        override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+            if (customView != null) { callback.onCustomViewHidden(); return }
+            customView = view
+            customViewCallback = callback
+            barsVisible = true
+            activity.setFullscreen(true)
+            if (pendingPip) { pendingPip = false; main.postDelayed({ activity.enterPip() }, 300) }
+        }
+
+        override fun onHideCustomView() { exitFullscreen() }
+
+        override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
+            // Sign-in flows open pop-ups (OAuth windows): always allowed on sign-in sites.
+            val authOpener = AuthHosts.allowsPopups(tab.pageHost) || AuthHosts.isSignIn(tab.pageUrl)
+            if (!isUserGesture && !authOpener) { notifyPopupBlocked(); return false }
+            var guard: Pair<String?, String?>? = null
+            if (!authOpener && tab.shieldOn && settings.adBlock && settings.aggressiveBlocking) {
+                // Only a tap on a real link may open a window, and the new page must belong to that link's
+                // site (or this site). Pop-unders fired from a tap anywhere else are refused.
+                val hit = view.hitTestResult
+                val isLink = hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE || hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                val href = hit.extra
+                // A tap on a button (not a link) may open a window only toward a sign-in site ("Sign in with Google").
+                if (!isLink && !isUserGesture) { notifyPopupBlocked(); return false }
+                if (href != null && href.startsWith("http") && AdBlocker.isPopupOrAdHost(href) && siteOf(href) != siteOf(tab.url)) { notifyPopupBlocked(); return false }
+                guard = (if (href != null && href.startsWith("http")) siteOf(href) else siteOf(tab.url)) to siteOf(tab.url)
+            }
+            val newTab = newTab(null, tab.incognito, true, tab.id)
+            newTab.popupGuard = guard
+            newTab.showHome = false
+            val wv = ensureWebView(newTab)
+            val transport = resultMsg.obj as WebView.WebViewTransport
+            transport.webView = wv
+            resultMsg.sendToTarget()
+            return true
+        }
+
+        override fun onCloseWindow(window: WebView) {
+            tabs.firstOrNull { it.webView === window }?.let { closeTab(it.id) }
+        }
+
+        override fun onShowFileChooser(webView: WebView, filePathCallback: ValueCallback<Array<Uri>>, fileChooserParams: FileChooserParams): Boolean {
+            fileCallback?.onReceiveValue(null)
+            fileCallback = filePathCallback
+            return activity.launchFileChooser(fileChooserParams)
+        }
+
+        override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) {
+            if (tab.incognito) { callback.invoke(origin, false, false); return }
+            permissionPrompt = SitePermission.Geo(origin, callback)
+        }
+
+        override fun onPermissionRequest(request: PermissionRequest) {
+            main.post { permissionPrompt = SitePermission.Media(request.origin.toString(), request) }
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+            if ((permissionPrompt as? SitePermission.Media)?.request === request) permissionPrompt = null
+        }
+
+        override fun getDefaultVideoPoster(): Bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+    }
+
+    fun exitFullscreen() {
+        customView = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        activity.setFullscreen(false)
+    }
+
+    fun onPause() {
+        current?.captureThumbnail()
+        saveSession()
+        CookieManager.getInstance().flush()
+    }
+
+    fun onDestroy() {
+        uiScope.cancel()
+        saveSession()
+        tabs.forEach { destroy(it) }
+    }
+
+    /** A login another app started has handed control back to an app: close the tab and return to that app. */
+    private fun handedOffToApp(tab: BrowserTab) {
+        tab.openedByApp = false
+        if (tabs.any { it.id == tab.id }) closeTab(tab.id)
+        activity.moveTaskToBack(true)
+    }
+
+    private fun checkGoogleBlocked(tab: BrowserTab, view: WebView) {
+        if (!AuthHosts.isGoogleSignIn(view.url)) return
+        view.evaluateJavascript("(function(){var t=(document.body&&document.body.innerText)||'';return /may not be secure|disallowed_useragent/i.test(t);})()") { r ->
+            if (r == "true") tab.googleBlocked = true
+        }
+    }
+
+    companion object {
+        const val INCOGNITO_PROFILE = "NymIncognito"
+        private const val MEDIA_PLAYING_JS = "(function(){try{return [].some.call(document.querySelectorAll('video,audio'),function(m){return !m.paused&&!m.ended;});}catch(e){return false;}})()"
+        private val MEDIA_EXT = Regex("\\.(mp4|webm|m4v|mov|mkv|3gp|mp3|m4a|aac|oga|opus|flac|wav|m3u8)(\\?|#|$)", RegexOption.IGNORE_CASE)
+        private val HLS_EXT = Regex("\\.m3u8(\\?|#|$)", RegexOption.IGNORE_CASE)
+        /** Floating controls height + margins (dp): the page gets this much room at its end. */
+        const val PIECE_BOTTOM_DP = 76
+        private val SEGMENT_RE = Regex("(seg|segment|frag|fragment|chunk|part)[-_]?\\d+|[-_/]\\d{1,6}\\.(mp4|m4s|m4a|m4v)$", RegexOption.IGNORE_CASE)
+        fun isYouTube(host: String) = host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be"
+        private val AUDIO_EXT = Regex("\\.(mp3|m4a|aac|oga|opus|flac|wav)(\\?|#|$)", RegexOption.IGNORE_CASE)
+        private val YT_AD_PATHS = Regex("youtube\\.com/(pagead/|api/stats/ads|ptracking|get_midroll_info|youtubei/v1/player/ad_break)|doubleclick\\.net|googleadservices\\.com|youtube\\.com/generate_204\\?.*ad", RegexOption.IGNORE_CASE)
+        private val EXCLUDED_MEDIA = Regex("googlevideo\\.com|youtube\\.com|ytimg\\.com|netflix|nflxvideo|primevideo|disneyplus|hulu|drm", RegexOption.IGNORE_CASE)
+    }
+}
+
+/** JavaScript → Kotlin bridge for the media scanner. */
+class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Page reports ids/classes it contains; answer with CSS for matching generic cosmetic filters. */
+    @android.webkit.JavascriptInterface
+    fun cosmeticTokens(json: String) {
+        if (!tab.shieldOn) return
+        val tokens = runCatching { JSONArray(json).let { a -> (0 until a.length()).map { a.getString(it) } } }.getOrNull() ?: return
+        val css = AdBlocker.cssForTokens(tokens, tab.pageHost)
+        if (css.isNotEmpty()) main.post { tab.webView?.evaluateJavascript(Scripts.cosmeticAppend(css), null) }
+    }
+
+    @android.webkit.JavascriptInterface
+    fun onPopupBlocked(url: String) { main.post { c.notifyPopupBlocked() } }
+
+    @android.webkit.JavascriptInterface
+    fun onMedia(json: String) {
+        runCatching {
+            val arr = JSONArray(json)
+            val items = (0 until arr.length()).map { arr.getJSONObject(it) }
+                .map { MediaItem(it.getString("url"), it.optString("kind", "video"), it.optString("title"), it.optString("quality")) }
+            main.post { items.forEach { c.addDetected(tab, it) } }
+        }
+    }
+
+    private fun color(hex: String): Int? = runCatching { android.graphics.Color.parseColor(hex) }.getOrNull()
+
+    @android.webkit.JavascriptInterface
+    fun onPageColors(top: String, bottom: String) {
+        val t = color(top); val b = color(bottom)
+        main.post { if (t != null) tab.topColor = t; if (b != null) tab.bottomColor = b }
+    }
+
+    @android.webkit.JavascriptInterface
+    fun onFixedBottom(fixed: Boolean) { main.post { if (tab.fixedBottom != fixed) { tab.fixedBottom = fixed; if (!fixed) c.barsVisible = true } } }
+
+    @android.webkit.JavascriptInterface
+    fun onVideoPlaying(json: String) {
+        runCatching {
+            val o = JSONObject(json)
+            val v = VideoInfo(o.optString("src"), o.optDouble("time", 0.0), o.optDouble("dur", 0.0), o.optInt("w"), o.optInt("h"), o.optString("title"), o.optString("page"))
+            main.post {
+                tab.playingVideo = v; tab.sawVideo = true
+                if (c.settings.mediaDetection && v.src.startsWith("http")) c.scanMedia()
+            }
+        }
+    }
+
+    @android.webkit.JavascriptInterface
+    fun onVideoPaused() { main.post { tab.playingVideo = null } }
+
+    @android.webkit.JavascriptInterface
+    fun onMediaElement() { main.post { if (c.settings.mediaDetection && tab.id == c.currentId) c.scanMedia() } }
+
+    @android.webkit.JavascriptInterface
+    fun onTouchVideo(on: Boolean) { tab.touchOnVideo = on }
+
+    @android.webkit.JavascriptInterface
+    fun trBatch(id: Int, json: String, src: String?) {
+        val texts = runCatching { JSONArray(json).let { a -> (0 until a.length()).map { a.getString(it) } } }.getOrNull() ?: return
+        main.post { c.translateBatch(tab, id, texts, src?.takeIf { it.isNotBlank() }) }
+    }
+
+    @android.webkit.JavascriptInterface
+    fun trState(done: Int, total: Int, errors: Int, msg: String?) { main.post { c.translateState(tab, done, total, errors, msg ?: "") } }
+
+    @android.webkit.JavascriptInterface
+    fun blockElement(selector: String) { main.post { c.blockElement(tab, selector) } }
+}

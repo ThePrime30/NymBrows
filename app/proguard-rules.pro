@@ -1,0 +1,3 @@
+-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }
+-keep class com.nymbrows.browser.browser.JsBridge { *; }
+-dontwarn org.jetbrains.annotations.**

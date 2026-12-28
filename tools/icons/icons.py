@@ -1,0 +1,161 @@
+import math, os, cairosvg
+from PIL import Image, ImageDraw, ImageFont
+from geom import *
+from shapely import affinity
+from shapely.geometry import LineString
+
+def lin(x1,y1,x2,y2,*stops): return dict(t='linear',x1=x1,y1=y1,x2=x2,y2=y2,stops=stops)
+def rad(cx,cy,r,*stops): return dict(t='radial',cx=cx,cy=cy,r=r,stops=stops)
+# stop = (offset, '#RRGGBB', alpha)
+TOPLIGHT=lambda a,b,c: rad(54,6,84,(0,a,1),(0.55,b,1),(1,c,1))
+NGRAD=lambda a,b: lin(0,T-OV,0,B+OV,(0,a,1),(1,b,1))
+OUTER=affinity.scale(N,1,1)  # same geometry everywhere
+def stroke_path(p0,p1): return f'M{p0[0]:.2f},{p0[1]:.2f} L{p1[0]:.2f},{p1[1]:.2f}'
+SH=path_of(affinity.translate(N,0.6,0.7)); HI=path_of(affinity.translate(N,-0.45,-0.5))
+
+ICONS=[
+ dict(id='obsidian',name='Obsidian',tag='Recommended',bg=TOPLIGHT('#1D1D1D','#0F0F0F','#090909'),
+      els=[dict(d=NPATH,fill=NGRAD('#454545','#2A2A2A')),
+           dict(d=stroke_path(*EDGE),stroke=lin(L,T,R,B,(0,'#D9C7A2',0.95),(1,'#D9C7A2',0.15)),w=0.75)]),
+ dict(id='ivory',name='Ivory',bg=TOPLIGHT('#FBF8F2','#F2ECE1','#E6DECF'),
+      els=[dict(d=NPATH,fill='#151413')]),
+ dict(id='midnight',name='Midnight',bg=lin(54,10,54,100,(0,'#142447',1),(0.6,'#0A1328',1),(1,'#04060C',1)),
+      els=[dict(d=NPATH,stroke=lin(L,T,R,B,(0,'#EAD7AE',1),(1,'#B89A64',1)),w=0.85,join='miter')]),
+ dict(id='ember',name='Ember',bg=TOPLIGHT('#1A1715','#0D0C0B','#080707'),
+      els=[dict(d=NPATH,fill=NGRAD('#353231','#221F1E')),
+           dict(d=stroke_path(*CENTER),stroke=lin(L,T,R,B,(0,'#FFB347',1),(0.5,'#FF6A13',1),(1,'#E8380D',1)),w=1.25)]),
+ dict(id='aurora',name='Aurora',bg=TOPLIGHT('#161A2A','#0B0D17','#06070D'),
+      els=[dict(d=NPATH,fill=lin(L,T,R,B,(0,'#6FF3F0',0.92),(0.5,'#7FA8FF',0.9),(1,'#9B6BFF',0.92))),
+           dict(d=NPATH,stroke=lin(0,T,0,B,(0,'#FFFFFF',0.55),(1,'#FFFFFF',0.05)),w=0.45)]),
+ dict(id='jade',name='Jade',bg=TOPLIGHT('#1C5A45','#0F3A2C','#08241B'),
+      els=[dict(d=NPATH,fill=lin(0,T-OV,0,B+OV,(0,'#F4F6F7',1),(0.55,'#C3CACD',1),(1,'#8E979B',1)))]),
+ dict(id='linework',name='Linework',bg=TOPLIGHT('#2A2B2F','#1E1F22','#17181A'),
+      els=[dict(d=NPATH,stroke='#F2F2F2',w=1.1,join='miter')]),
+ dict(id='oxblood',name='Oxblood',bg=TOPLIGHT('#6A1A20','#4A1015','#2C080B'),
+      els=[dict(d=SH,fill='#000000',a=0.45),dict(d=HI,fill='#FFC9C0',a=0.22),dict(d=NPATH,fill=NGRAD('#8A2A31','#5E171D'))]),
+]
+
+def hexa(c,a=1.0): return '#%02X%s'%(round(a*255),c[1:].upper())
+
+# ---------------------------------------------------------------- SVG
+def svg_paint(p,gid,defs):
+    if isinstance(p,str): return p
+    if p['t']=='linear':
+        defs.append(f'<linearGradient id="{gid}" gradientUnits="userSpaceOnUse" x1="{p["x1"]}" y1="{p["y1"]}" x2="{p["x2"]}" y2="{p["y2"]}">'+''.join(f'<stop offset="{o}" stop-color="{c}" stop-opacity="{a}"/>' for o,c,a in p['stops'])+'</linearGradient>')
+    else:
+        defs.append(f'<radialGradient id="{gid}" gradientUnits="userSpaceOnUse" cx="{p["cx"]}" cy="{p["cy"]}" r="{p["r"]}">'+''.join(f'<stop offset="{o}" stop-color="{c}" stop-opacity="{a}"/>' for o,c,a in p['stops'])+'</radialGradient>')
+    return f'url(#{gid})'
+def squircle():
+    pts=[]
+    for i in range(360):
+        t=2*math.pi*i/360; c,s=math.cos(t),math.sin(t)
+        pts.append((54+36*math.copysign(abs(c)**0.4,c),54+36*math.copysign(abs(s)**0.4,s)))
+    return 'M'+' L'.join(f'{x:.2f},{y:.2f}' for x,y in pts)+' Z'
+def to_svg(ic,mono=False):
+    defs=[];body=[]
+    if mono:
+        body.append(f'<path d="{NPATH}" fill="#FFFFFF"/>')
+    else:
+        body.append(f'<rect width="108" height="108" fill="{svg_paint(ic["bg"],"bg",defs)}"/>')
+        for i,e in enumerate(ic['els']):
+            if 'fill' in e: body.append(f'<path d="{e["d"]}" fill="{svg_paint(e["fill"],f"f{i}",defs)}" fill-opacity="{e.get("a",1)}"/>')
+            else: body.append(f'<path d="{e["d"]}" fill="none" stroke="{svg_paint(e["stroke"],f"s{i}",defs)}" stroke-width="{e["w"]}" stroke-linejoin="{e.get("join","round")}" stroke-linecap="round" stroke-miterlimit="10"/>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72"><defs>{"".join(defs)}<clipPath id="sq"><path d="{squircle()}"/></clipPath></defs>'
+            f'<g clip-path="url(#sq)">{"".join(body)}</g></svg>')
+
+# ---------------------------------------------------------------- VectorDrawable
+def vd_paint(attr,p):
+    if isinstance(p,str): return f' android:{attr}="{p}"', ''
+    if p['t']=='linear':
+        g=f'<gradient android:type="linear" android:startX="{p["x1"]:.2f}" android:startY="{p["y1"]:.2f}" android:endX="{p["x2"]:.2f}" android:endY="{p["y2"]:.2f}">'
+    else:
+        g=f'<gradient android:type="radial" android:centerX="{p["cx"]}" android:centerY="{p["cy"]}" android:gradientRadius="{p["r"]}">'
+    g+=''.join(f'<item android:offset="{o}" android:color="{hexa(c,a)}"/>' for o,c,a in p['stops'])+'</gradient>'
+    return '', f'<aapt:attr name="android:{attr}">{g}</aapt:attr>'
+HEAD='<?xml version="1.0" encoding="utf-8"?>\n<!-- Generated by tools/icons (NymBrows v1.5). -->\n<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"\n    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">\n'
+def vd_el(e):
+    if 'fill' in e:
+        a,inner=vd_paint('fillColor',e['fill'])
+        alpha=f' android:fillAlpha="{e["a"]}"' if 'a' in e else ''
+        return f'    <path android:pathData="{e["d"]}"{a}{alpha}>{inner}</path>\n'
+    a,inner=vd_paint('strokeColor',e['stroke'])
+    return f'    <path android:pathData="{e["d"]}"{a} android:strokeWidth="{e["w"]}" android:strokeLineJoin="{e.get("join","round")}" android:strokeLineCap="round" android:strokeMiterLimit="10">{inner}</path>\n'
+def vd_bg(ic):
+    a,inner=vd_paint('fillColor',ic['bg'])
+    return HEAD+f'    <path android:pathData="M0,0h108v108h-108z"{a}>{inner}</path>\n</vector>\n'
+def vd_fg(ic): return HEAD+''.join(vd_el(e) for e in ic['els'])+'</vector>\n'
+def vd_preview(ic):
+    # one vector (background + mark) showing the visible 72x72 area, for in-app previews
+    a,inner=vd_paint('fillColor',ic['bg'])
+    h=HEAD.replace('android:viewportWidth="108" android:viewportHeight="108"','android:viewportWidth="72" android:viewportHeight="72"').replace('108dp','72dp')
+    return h+'    <group android:translateX="-18" android:translateY="-18">\n'+f'    <path android:pathData="M0,0h108v108h-108z"{a}>{inner}</path>\n'+''.join(vd_el(e) for e in ic['els'])+'    </group>\n</vector>\n'
+MONO=HEAD+f'    <path android:pathData="{NPATH}" android:fillColor="#FFFFFFFF"/>\n</vector>\n'
+
+def write_res(res):
+    d=f'{res}/drawable'; m=f'{res}/mipmap-anydpi-v26'
+    os.makedirs(d,exist_ok=True); os.makedirs(m,exist_ok=True)
+    open(f'{d}/ic_launcher_monochrome.xml','w').write(MONO)
+    for ic in ICONS:
+        i=ic['id']
+        v24=f'{res}/drawable-anydpi-v24'; os.makedirs(v24,exist_ok=True)   # gradients need API 24; only adaptive icons (26+) use these
+        open(f'{v24}/icon_bg_{i}.xml','w').write(vd_bg(ic))
+        open(f'{v24}/icon_fg_{i}.xml','w').write(vd_fg(ic))
+        open(f'{d}/icon_preview_{i}.xml','w').write(vd_preview(ic))
+        ai=('<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            f'    <background android:drawable="@drawable/icon_bg_{i}" />\n    <foreground android:drawable="@drawable/icon_fg_{i}" />\n'
+            '    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />\n</adaptive-icon>\n')
+        open(f'{m}/ic_launcher_{i}.xml','w').write(ai)
+        open(f'{m}/ic_launcher_{i}_round.xml','w').write(ai)
+    open(f'{d}/nym_mark.xml','w').write(vd_preview(ICONS[0]))
+
+def png(ic,size,mono=False,path=None):
+    out=path or f'/tmp/ic_{ic["id"]}_{size}{"_m" if mono else ""}.png'
+    cairosvg.svg2png(bytestring=to_svg(ic,mono).encode(),write_to=out,output_width=size,output_height=size)
+    return out
+
+# alternative treatments of the default (for the pick)
+from shapely.geometry import Polygon as _P
+def _tip():
+    a=A2; p=lerp(A2,Q2,0.16); q=(R,B+OV-4.2)
+    return path_of(_P([a,p,(R-S+0.0,B+OV-4.2*0.5),q]).buffer(0).intersection(N))
+VAR={
+ 'a':ICONS[0],
+ 'b':dict(id='b',name='b',bg=ICONS[0]['bg'],els=[dict(d=NPATH,fill=NGRAD('#454545','#2A2A2A')),dict(d=_tip(),fill=lin(0,B-4,0,B+OV,(0,'#EAD9B6',1),(1,'#B39A6E',1)))]),
+ 'c':dict(id='c',name='c',bg=ICONS[0]['bg'],els=[dict(d=NPATH,fill=NGRAD('#454545','#2A2A2A')),dict(d=f'M{R+5.6:.2f},{T+1.4:.2f} m-1.9,0 a1.9,1.9 0 1,0 3.8,0 a1.9,1.9 0 1,0 -3.8,0',fill=lin(0,T-1,0,T+3,(0,'#EAD9B6',1),(1,'#B39A6E',1)))]),
+}
+def legacy_mipmaps(res):
+    """PNG launcher icons for Android 6.0-7.1 (no adaptive icons there): squircle + round, every density."""
+    dens={'mdpi':48,'hdpi':72,'xhdpi':96,'xxhdpi':144,'xxxhdpi':192}
+    for ic in ICONS:
+        sq=to_svg(ic)
+        rnd=sq.replace(f'<path d="{squircle()}"/>','<circle cx="54" cy="54" r="36"/>')
+        for dn,px in dens.items():
+            d=f'{res}/mipmap-{dn}'; os.makedirs(d,exist_ok=True)
+            # 1/24 inset like Material legacy icons so the shape doesn't touch the cell edge
+            for svg,suffix in ((sq,''),(rnd,'_round')):
+                inner=round(px*22/24); off=(px-inner)//2
+                tmp=f'/tmp/leg.png'; cairosvg.svg2png(bytestring=svg.encode(),write_to=tmp,output_width=inner,output_height=inner)
+                canvas=Image.new('RGBA',(px,px),(0,0,0,0)); im=Image.open(tmp).convert('RGBA'); canvas.paste(im,(off,off),im)
+                canvas.save(f'{d}/ic_launcher_{ic["id"]}{suffix}.png',optimize=True)
+
+if __name__=='__main__':
+    import os
+    OUT=os.environ.get('NYM_ICON_OUT','build/icons'); os.makedirs(OUT,exist_ok=True)
+    for k,v in VAR.items(): png(v,512,path=f'{OUT}/NymBrows-logo-{k}.png')
+    import sys
+    if len(sys.argv)>1: write_res(sys.argv[1]); legacy_mipmaps(sys.argv[1])
+    png(ICONS[0],512,path=f'{OUT}/NymBrows-logo.png')
+    # contact sheet
+    cw=300; sheet=Image.new('RGB',(cw*4,2*470+40),(52,58,72)); dr=ImageDraw.Draw(sheet)
+    try: f=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',22); f2=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',15)
+    except: f=f2=ImageFont.load_default()
+    for k,ic in enumerate(ICONS):
+        x=(k%4)*cw; y=(k//4)*470+20
+        big=Image.open(png(ic,192)).convert('RGBA'); sheet.paste(big,(x+54,y),big)
+        sm=Image.open(png(ic,48)).convert('RGBA'); sheet.paste(sm,(x+54,y+210),sm)
+        sm2=Image.open(png(ic,96)).convert('RGBA'); sheet.paste(sm2,(x+120,y+210),sm2)
+        mo=Image.open(png(ic,48,True)).convert('RGBA'); bgm=Image.new('RGBA',(48,48),(70,84,60,255)); bgm.alpha_composite(mo); sheet.paste(bgm,(x+234,y+210))
+        dr.text((x+54,y+320),ic['name'],fill=(240,240,240),font=f)
+        if ic.get('tag'): dr.text((x+54,y+350),ic['tag'],fill=(217,199,162),font=f2)
+    sheet.save(f'{OUT}/NymBrows-icons.png')
+    print('ok')

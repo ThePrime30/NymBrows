@@ -1,0 +1,422 @@
+package com.nymbrows.browser.download
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import androidx.compose.runtime.mutableStateListOf
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.nymbrows.browser.NymApp
+import com.nymbrows.browser.core.Net
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.coroutineContext
+
+enum class DlState { QUEUED, RUNNING, PAUSED, DONE, FAILED, CANCELED }
+
+/** One media download handled by NymBrows' own download manager (direct files and HLS streams). */
+data class DlTask(
+    val id: Long,
+    val url: String,
+    val title: String,
+    val fileName: String,
+    val hls: Boolean,
+    val quality: String = "",
+    val audioUrl: String? = null,
+    val toPlaylist: Boolean = false,
+    val folder: String = "Saved",
+    val ua: String? = null,
+    val referer: String? = null,
+    val cookie: String? = null,
+    val page: String? = null,
+    val state: DlState = DlState.QUEUED,
+    val done: Long = 0,
+    val total: Long = -1,
+    val segDone: Int = 0,
+    val segTotal: Int = 0,
+    val output: String? = null,
+    val mime: String = "video/mp4",
+    val error: String? = null,
+    val created: Long = System.currentTimeMillis(),
+    val speed: Long = 0,
+) {
+    val fraction: Float get() = when {
+        segTotal > 0 -> segDone.toFloat() / segTotal
+        total > 0 -> (done.toFloat() / total).coerceIn(0f, 1f)
+        else -> -1f
+    }
+    val active get() = state == DlState.QUEUED || state == DlState.RUNNING
+
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("url", url).put("title", title).put("fileName", fileName).put("hls", hls)
+        .put("quality", quality).put("audioUrl", audioUrl ?: "").put("toPlaylist", toPlaylist).put("folder", folder)
+        .put("ua", ua ?: "").put("referer", referer ?: "").put("cookie", cookie ?: "").put("page", page ?: "")
+        .put("state", state.name).put("done", done).put("total", total).put("segDone", segDone).put("segTotal", segTotal)
+        .put("output", output ?: "").put("mime", mime).put("error", error ?: "").put("created", created)
+
+    companion object {
+        fun fromJson(o: JSONObject) = DlTask(
+            o.getLong("id"), o.getString("url"), o.optString("title"), o.optString("fileName"), o.optBoolean("hls"),
+            o.optString("quality"), o.optString("audioUrl").ifBlank { null }, o.optBoolean("toPlaylist"), o.optString("folder", "Saved"),
+            o.optString("ua").ifBlank { null }, o.optString("referer").ifBlank { null }, o.optString("cookie").ifBlank { null }, o.optString("page").ifBlank { null },
+            runCatching { DlState.valueOf(o.optString("state")) }.getOrDefault(DlState.FAILED).let { if (it == DlState.RUNNING || it == DlState.QUEUED) DlState.PAUSED else it },
+            o.optLong("done"), o.optLong("total", -1), o.optInt("segDone"), o.optInt("segTotal"),
+            o.optString("output").ifBlank { null }, o.optString("mime", "video/mp4"), o.optString("error").ifBlank { null }, o.optLong("created"),
+        )
+    }
+}
+
+/**
+ * NymBrows download manager for media: resumable direct downloads (HTTP Range) and HLS streams
+ * (parallel segments, AES-128 decryption, merged and remuxed to MP4). Runs inside [DownloadService]
+ * so downloads continue in the background with a progress notification.
+ */
+object DownloadEngine {
+    val tasks = mutableStateListOf<DlTask>()
+    private lateinit var app: Context
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobs = HashMap<Long, Job>()
+    private val main = Handler(Looper.getMainLooper())
+    private val file by lazy { File(app.filesDir, "media_downloads.json") }
+    private val maxConcurrent = 2
+    var onChange: (() -> Unit)? = null
+
+    fun init(ctx: Context) {
+        if (::app.isInitialized) return
+        app = ctx.applicationContext
+        runCatching {
+            if (file.exists()) {
+                val a = JSONArray(file.readText())
+                for (i in 0 until a.length()) runCatching { tasks.add(DlTask.fromJson(a.getJSONObject(i))) }
+            }
+        }
+    }
+
+    val activeCount: Int get() = tasks.count { it.active }
+
+    private fun save() {
+        val snap = tasks.toList()
+        scope.launch {
+            synchronized(this@DownloadEngine) {
+                runCatching {
+                    val a = JSONArray(); snap.forEach { a.put(it.toJson()) }
+                    val tmp = File(file.parentFile, file.name + ".tmp"); tmp.writeText(a.toString()); tmp.renameTo(file)
+                }
+            }
+        }
+    }
+
+    private fun update(id: Long, persist: Boolean = false, f: (DlTask) -> DlTask) {
+        main.post {
+            val i = tasks.indexOfFirst { it.id == id }
+            if (i >= 0) { tasks[i] = f(tasks[i]); if (persist) save(); onChange?.invoke() }
+        }
+    }
+
+    fun get(id: Long) = tasks.firstOrNull { it.id == id }
+
+    fun enqueue(ctx: Context, t: DlTask) {
+        init(ctx)
+        tasks.add(0, t.copy(state = DlState.QUEUED))
+        save()
+        ensureService(ctx)
+        schedule()
+    }
+
+    fun pause(id: Long) {
+        jobs.remove(id)?.cancel()
+        update(id, true) { if (it.active) it.copy(state = DlState.PAUSED, speed = 0) else it }
+        main.post { schedule() }
+    }
+
+    fun resume(ctx: Context, id: Long) {
+        update(id, true) { it.copy(state = DlState.QUEUED, error = null) }
+        ensureService(ctx)
+        main.post { schedule() }
+    }
+
+    fun cancel(id: Long) {
+        jobs.remove(id)?.cancel()
+        update(id, true) { it.copy(state = DlState.CANCELED, speed = 0) }
+        scope.launch { workDir(id).deleteRecursively() }
+        main.post { schedule() }
+    }
+
+    fun delete(id: Long, deleteFile: Boolean) {
+        jobs.remove(id)?.cancel()
+        val t = get(id)
+        main.post {
+            tasks.removeAll { it.id == id }; save(); onChange?.invoke(); schedule()
+        }
+        scope.launch {
+            workDir(id).deleteRecursively()
+            if (deleteFile && t?.output != null && !t.toPlaylist) runCatching {
+                val o = t.output
+                if (o.startsWith("content:")) app.contentResolver.delete(Uri.parse(o), null, null) else File(o).delete()
+            }
+        }
+    }
+
+    private fun ensureService(ctx: Context) {
+        runCatching { ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java)) }
+    }
+
+    /** Starts queued tasks up to the concurrency limit. Main thread. */
+    fun schedule() {
+        val running = jobs.keys.size
+        if (running >= maxConcurrent) return
+        tasks.filter { it.state == DlState.QUEUED && !jobs.containsKey(it.id) }.reversed().take(maxConcurrent - running).forEach { t ->
+            jobs[t.id] = scope.launch {
+                update(t.id) { it.copy(state = DlState.RUNNING, error = null) }
+                try {
+                    if (t.hls) runHls(t) else runFile(t)
+                } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    update(t.id, true) { it.copy(state = DlState.FAILED, error = e.message ?: e.javaClass.simpleName, speed = 0) }
+                } finally {
+                    main.post { if (jobs[t.id]?.isActive != true) jobs.remove(t.id); schedule(); onChange?.invoke() }
+                }
+            }
+        }
+    }
+
+    private fun workDir(id: Long) = File(app.getExternalFilesDir(null) ?: app.filesDir, "dl/$id").apply { mkdirs() }
+
+    private fun req(t: DlTask, url: String): Request.Builder {
+        val b = Request.Builder().url(url)
+        b.header("User-Agent", t.ua ?: "Mozilla/5.0 (Linux; Android) NymBrows")
+        t.referer?.let { b.header("Referer", it) }
+        t.cookie?.let { b.header("Cookie", it) }
+        return b
+    }
+
+    private fun http() = Net.get(app).newBuilder().readTimeout(40, java.util.concurrent.TimeUnit.SECONDS).build()
+
+    // ------------------------------------------------------------------ direct file
+
+    private suspend fun runFile(t: DlTask) {
+        val dir = workDir(t.id)
+        val part = File(dir, "data.part")
+        val client = http()
+        var have = if (part.exists()) part.length() else 0L
+        val rb = req(t, t.url)
+        if (have > 0) rb.header("Range", "bytes=$have-")
+        client.newCall(rb.build()).execute().use { r ->
+            if (r.code == 416 && have > 0) { /* already complete */ }
+            else {
+                if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
+                val body = r.body ?: throw Exception("Empty response")
+                val append = r.code == 206 && have > 0
+                if (!append) have = 0
+                val len = body.contentLength()
+                val total = if (len > 0) len + have else -1
+                val mime = body.contentType()?.let { "${it.type}/${it.subtype}" }
+                update(t.id) { it.copy(total = total, done = have, mime = mime?.takeIf { m -> m.startsWith("video") || m.startsWith("audio") } ?: it.mime) }
+                FileOutputStream(part, append).use { out ->
+                    val input = body.byteStream()
+                    val buf = ByteArray(128 * 1024)
+                    var done = have
+                    var lastT = System.currentTimeMillis(); var lastB = done
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = input.read(buf); if (n < 0) break
+                        out.write(buf, 0, n); done += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastT >= 500) {
+                            val sp = (done - lastB) * 1000 / (now - lastT)
+                            val d = done
+                            update(t.id) { it.copy(done = d, speed = sp) }
+                            lastT = now; lastB = done
+                        }
+                    }
+                }
+            }
+        }
+        val cur = get(t.id) ?: t
+        finish(cur, part, cur.fileName)
+    }
+
+    // ------------------------------------------------------------------ HLS
+
+    private fun fetchText(t: DlTask, url: String): String =
+        http().newCall(req(t, url).build()).execute().use { r -> if (!r.isSuccessful) throw Exception("Playlist HTTP ${r.code}"); r.body?.string() ?: "" }
+
+    private suspend fun runHls(t: DlTask) {
+        var url = t.url
+        var audio = t.audioUrl
+        var text = fetchText(t, url)
+        if (Hls.isMaster(text)) {
+            val v = Hls.parseMaster(text, url).firstOrNull() ?: throw Exception("No playable stream")
+            url = v.url; if (audio == null) audio = v.audioUrl
+            text = fetchText(t, url)
+        }
+        val video = Hls.parseMedia(text, url)
+        if (video.drm) throw Exception("This stream is DRM-protected and can't be downloaded")
+        if (video.segments.isEmpty()) throw Exception("Empty stream")
+        if (video.live) throw Exception("Live streams can't be downloaded")
+        val audioMedia = audio?.let { a -> Hls.parseMedia(fetchText(t, a), a).takeIf { !it.drm && it.segments.isNotEmpty() } }
+        val dir = workDir(t.id)
+        val totalSegs = video.segments.size + (audioMedia?.segments?.size ?: 0)
+        update(t.id) { it.copy(segTotal = totalSegs) }
+        val doneSegs = java.util.concurrent.atomic.AtomicInteger(0)
+        val bytes = AtomicLong(0)
+        val vDir = File(dir, "v").apply { mkdirs() }
+        val aDir = File(dir, "a").apply { mkdirs() }
+        val par = NymApp.get(app).settings.hlsParallel.coerceIn(1, 8)
+        var lastT = System.currentTimeMillis(); var lastB = 0L
+        val tick = {
+            val now = System.currentTimeMillis()
+            if (now - lastT >= 500) {
+                val b = bytes.get(); val sp = (b - lastB) * 1000 / (now - lastT).coerceAtLeast(1)
+                lastT = now; lastB = b
+                val sd = doneSegs.get()
+                // Size estimate from the average segment size so far.
+                val est = if (sd > 0) b * totalSegs / sd else -1
+                update(t.id) { it.copy(segDone = sd, done = b, total = est, speed = sp) }
+            }
+        }
+        suspend fun grab(m: Hls.Media, into: File) {
+            val keys = HashMap<String, ByteArray>()
+            m.segments.forEachIndexed { i, s -> val f = File(into, "%05d.seg".format(i)); if (f.exists() && f.length() > 0) { doneSegs.incrementAndGet(); bytes.addAndGet(f.length()) } }
+            val sem = Semaphore(par)
+            kotlinx.coroutines.coroutineScope {
+                m.segments.mapIndexed { i, s ->
+                    async {
+                        val f = File(into, "%05d.seg".format(i))
+                        if (f.exists() && f.length() > 0) return@async
+                        sem.withPermit {
+                            coroutineContext.ensureActive()
+                            var attempt = 0
+                            while (true) {
+                                try {
+                                    val rb = req(t, s.url)
+                                    if (s.rangeLen > 0) rb.header("Range", "bytes=${s.rangeOff}-${s.rangeOff + s.rangeLen - 1}")
+                                    var data = http().newCall(rb.build()).execute().use { r -> if (!r.isSuccessful) throw Exception("Segment HTTP ${r.code}"); r.body!!.bytes() }
+                                    val k = s.key
+                                    if (k != null && k.method == "AES-128" && k.uri != null) {
+                                        val keyBytes = synchronized(keys) { keys[k.uri] } ?: http().newCall(req(t, k.uri).build()).execute().use { r ->
+                                            if (!r.isSuccessful) throw Exception("Key HTTP ${r.code}"); r.body!!.bytes() }.also { kb -> synchronized(keys) { keys[k.uri] = kb } }
+                                        val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                                        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(k.iv ?: Hls.ivFor(s.seq)))
+                                        data = c.doFinal(data)
+                                    }
+                                    val tmp = File(into, "%05d.tmp".format(i))
+                                    tmp.writeBytes(data); tmp.renameTo(f)
+                                    bytes.addAndGet(data.size.toLong()); doneSegs.incrementAndGet(); tick()
+                                    break
+                                } catch (e: Exception) {
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
+                                    if (++attempt >= 4) throw e
+                                    kotlinx.coroutines.delay(800L * attempt)
+                                }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+        grab(video, vDir)
+        if (audioMedia != null) grab(audioMedia, aDir)
+        update(t.id) { it.copy(segDone = totalSegs, error = "Merging…") }
+        val fmp4 = video.mapUrl != null
+        fun concat(m: Hls.Media, d: File, out: File) {
+            FileOutputStream(out).use { o ->
+                m.mapUrl?.let { mu ->
+                    val rb = req(t, mu); m.mapRange?.let { (len, off) -> rb.header("Range", "bytes=$off-${off + len - 1}") }
+                    http().newCall(rb.build()).execute().use { r -> if (!r.isSuccessful) throw Exception("Init HTTP ${r.code}"); o.write(r.body!!.bytes()) }
+                }
+                m.segments.indices.forEach { i -> File(d, "%05d.seg".format(i)).inputStream().use { it.copyTo(o, 256 * 1024) } }
+            }
+        }
+        val vOut = File(dir, if (fmp4) "video.m4s" else "video.ts")
+        concat(video, vDir, vOut)
+        val inputs = arrayListOf(vOut)
+        if (audioMedia != null) { val aOut = File(dir, if (audioMedia.mapUrl != null) "audio.m4s" else "audio.ts"); concat(audioMedia, aDir, aOut); inputs.add(aOut) }
+        val mp4 = File(dir, "video.mp4")
+        val base = t.fileName.substringBeforeLast('.')
+        val (result, name) = if (Remux.toMp4(inputs, mp4)) mp4 to "$base.mp4"
+            else { mp4.delete(); if (fmp4) vOut to "$base.mp4" else vOut to "$base.ts" }
+        vDir.deleteRecursively(); aDir.deleteRecursively()
+        val cur = get(t.id) ?: t
+        finish(cur.copy(mime = if (name.endsWith(".ts")) "video/mp2t" else "video/mp4"), result, name)
+    }
+
+    // ------------------------------------------------------------------ finish
+
+    private fun finish(t: DlTask, src: File, name0: String) {
+        val name = safeName(name0)
+        val out: String
+        if (t.toPlaylist) {
+            val dir = File(app.getExternalFilesDir(null) ?: app.filesDir, "Playlist/${safeName(t.folder)}").apply { mkdirs() }
+            var dst = File(dir, name); var n = 1
+            while (dst.exists()) dst = File(dir, name.substringBeforeLast('.') + " ($n)." + name.substringAfterLast('.', "mp4")).also { n++ }
+            if (!src.renameTo(dst)) { src.copyTo(dst, true); src.delete() }
+            out = dst.path
+            main.post { PlaylistStore.get(app).add(PlaylistEntry(System.nanoTime(), t.title.ifBlank { name }, dst.path, t.folder, t.page ?: t.url, System.currentTimeMillis())) }
+        } else {
+            out = exportToDownloads(src, name, t.mime)
+            src.delete()
+        }
+        workDir(t.id).deleteRecursively()
+        update(t.id, true) { it.copy(state = DlState.DONE, output = out, fileName = name, error = null, speed = 0, done = File(out).takeIf { f -> f.exists() }?.length() ?: it.done) }
+    }
+
+    private fun safeName(n: String) = n.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_").trim().take(120).ifBlank { "video.mp4" }
+
+    private fun exportToDownloads(src: File, name: String, mime: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cv = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NymBrows")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val r = app.contentResolver
+            val uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: throw Exception("Can't create file in Downloads")
+            r.openOutputStream(uri)!!.use { o -> src.inputStream().use { it.copyTo(o, 256 * 1024) } }
+            cv.clear(); cv.put(MediaStore.Downloads.IS_PENDING, 0); r.update(uri, cv, null, null)
+            return uri.toString()
+        }
+        @Suppress("DEPRECATION")
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NymBrows").apply { mkdirs() }
+        var dst = File(dir, name); var n = 1
+        while (dst.exists()) dst = File(dir, name.substringBeforeLast('.') + " ($n)." + name.substringAfterLast('.', "mp4")).also { n++ }
+        src.copyTo(dst, true)
+        return dst.path
+    }
+
+    /** A Uri other apps (and the player) can read for a finished task. */
+    fun uriFor(ctx: Context, t: DlTask): Uri? {
+        val o = t.output ?: return null
+        if (o.startsWith("content:")) return Uri.parse(o)
+        val f = File(o); if (!f.exists()) return null
+        return runCatching { FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f) }.getOrNull() ?: Uri.fromFile(f)
+    }
+
+    fun mimeOf(name: String, fallback: String) =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: fallback
+}

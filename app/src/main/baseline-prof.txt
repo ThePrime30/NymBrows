@@ -1,0 +1,15 @@
+# NymBrows startup / scrolling profile (hand-written; installed by androidx.profileinstaller).
+# AOT-compile the app's own code paths that run at launch, while scrolling and while drawing the glass bars.
+HSPLcom/nymbrows/browser/MainActivity;->**(**)**
+HSPLcom/nymbrows/browser/NymApp;->**(**)**
+HSPLcom/nymbrows/browser/LinkRouterActivity;->**(**)**
+HSPLcom/nymbrows/browser/cct/**;->**(**)**
+HSPLcom/nymbrows/browser/browser/**;->**(**)**
+HSPLcom/nymbrows/browser/core/Settings**;->**(**)**
+HSPLcom/nymbrows/browser/core/AdBlocker**;->**(**)**
+HSPLcom/nymbrows/browser/core/UrlUtil**;->**(**)**
+HSPLcom/nymbrows/browser/core/AuthHosts**;->**(**)**
+HSPLcom/nymbrows/browser/core/UserAgents**;->**(**)**
+HSPLcom/nymbrows/browser/core/DisplayRate**;->**(**)**
+HSPLcom/nymbrows/browser/ui/**;->**(**)**
+Lcom/nymbrows/browser/**;
