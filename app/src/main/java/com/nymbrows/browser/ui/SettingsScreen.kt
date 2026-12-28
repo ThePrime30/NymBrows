@@ -112,6 +112,42 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
                 SwitchRow("Show NymBrows logo on home page", null, s.showHomeLogo) { s.showHomeLogo = it }
             }
 
+            Section("Customization", Icons.Rounded.AutoAwesome) {
+                SwitchRow("Pure black websites", "AMOLED look: pages get a true black (#000) background", s.pureBlackWeb) {
+                    s.pureBlackWeb = it
+                    // The web theme only changes the WebView context when the site's own dark mode is preferred.
+                    c.applyPureBlackAll(rebuild = s.pureBlackPreferSiteDark)
+                    if (it && s.webNightMode) c.show("Pure black replaces Night mode for web pages while it is on")
+                }
+                if (s.pureBlackWeb) {
+                    SwitchRow("Use the site's own dark mode first", "Sites with a dark theme show it (made pure black); others are darkened",
+                        s.pureBlackPreferSiteDark) { s.pureBlackPreferSiteDark = it; c.applyPureBlackAll(rebuild = true) }
+                    Label("Sites that keep their own colours")
+                    val ex = s.pureBlackExceptions.sorted()
+                    if (ex.isEmpty()) Text("None. Add a site below, or use ⋯ › Pure black on this site.", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                    ex.forEach { h ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(h, Modifier.weight(1f), fontSize = 14.sp)
+                            IconButton(onClick = { s.pureBlackExceptions = s.pureBlackExceptions - h; c.applyPureBlackAll(rebuild = false) }) {
+                                Icon(Icons.Rounded.Close, "Remove $h")
+                            }
+                        }
+                    }
+                    var newSite by remember { mutableStateOf("") }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(newSite, { newSite = it }, label = { Text("Add site (example.com)") }, singleLine = true, modifier = Modifier.weight(1f))
+                        IconButton(onClick = {
+                            val h = newSite.trim().lowercase().removePrefix("https://").removePrefix("http://").substringBefore('/').removePrefix("www.")
+                            if (h.contains('.')) { s.pureBlackExceptions = s.pureBlackExceptions + h; newSite = ""; c.applyPureBlackAll(rebuild = false) }
+                        }) { Icon(Icons.Rounded.Add, "Add site") }
+                    }
+                }
+                SwitchRow("Pure black browser UI", "Dark theme with black bars, menus and home page", s.pureBlackUi) { s.pureBlackUi = it }
+                SwitchRow("Hide N logo on home page", "Only the logo mark; the NymBrows name stays", !s.showHomeMark) { s.showHomeMark = !it }
+                SwitchRow("Floating video pill", "Playlist · Download · Float · Fullscreen while a video plays. Long-press it to move it", s.videoToolbar) { s.videoToolbar = it }
+                ClickRow("Reset video pill position", "Back to the default spot above the site's bottom bar") { s.resetVideoPill(); c.show("Video pill position reset") }
+            }
+
             Section("Display", Icons.Rounded.Speed) {
                 DisplaySettings(c, s)
                 EdgeHandleSettings(s)

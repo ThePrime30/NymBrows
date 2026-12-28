@@ -72,8 +72,10 @@ fun HomePage(c: BrowserController, app: NymApp, onSearchClick: () -> Unit, botto
                     textAlign = TextAlign.Center, color = cs.onSurfaceVariant, fontSize = 14.sp,
                 )
             } else if (app.settings.showHomeLogo) {
-                NymMark(64.dp)
-                Spacer(Modifier.height(14.dp))
+                if (app.settings.showHomeMark) {
+                    NymMark(64.dp)
+                    Spacer(Modifier.height(14.dp))
+                }
                 Text(
                     buildAnnotatedString {
                         withStyle(SpanStyle(fontWeight = FontWeight.Light)) { append("Nym") }

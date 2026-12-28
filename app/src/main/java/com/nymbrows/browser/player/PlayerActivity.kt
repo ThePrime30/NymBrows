@@ -12,7 +12,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
-import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -46,6 +45,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +68,12 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import com.nymbrows.browser.NymApp
 import com.nymbrows.browser.ui.NymTheme
 import kotlinx.coroutines.delay
@@ -99,6 +105,10 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_QUEUE_URLS = "queue_urls"
         const val EXTRA_QUEUE_TITLES = "queue_titles"
         const val EXTRA_QUEUE_INDEX = "queue_index"
+        /** Separate audio-only stream to play with the video (Instagram / Facebook DASH). */
+        const val EXTRA_AUDIO_URL = "audio_url"
+        /** The ⋮ menu may offer Download (false for YouTube / DRM / local files). */
+        const val EXTRA_CAN_DOWNLOAD = "can_download"
         /** The player the background-playback service wraps in a MediaSession. */
         @Volatile var sharedPlayer: ExoPlayer? = null
     }
@@ -115,6 +125,11 @@ class PlayerActivity : ComponentActivity() {
     private var sources by mutableStateOf<List<Pair<String, String>>>(emptyList())
     private var currentUrl by mutableStateOf("")
     private var vSize by mutableStateOf(VideoSize.UNKNOWN)
+    /** Audio-only stream paired with [currentUrl] (merged at playback, muxed on download). */
+    var currentAudio by mutableStateOf<String?>(null)
+        private set
+    private var mediaSourceFactory: DefaultMediaSourceFactory? = null
+    private var canDownload = false
     private var orientationDecided = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,16 +166,32 @@ class PlayerActivity : ComponentActivity() {
             .setConnectTimeoutMs(15000).setReadTimeoutMs(20000)
             .setDefaultRequestProperties(headers)
         val ds = DefaultDataSource.Factory(this, http)
-        return ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(ds))
+        val msf = DefaultMediaSourceFactory(ds)
+        mediaSourceFactory = msf
+        // Fast start (playback begins after 1 s of media) without stalls (2.5 s after a rebuffer, up to 50 s ahead).
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 1_000, 2_500)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(10_000, true)
+            .build()
+        // Hardware (MediaCodec) decoders first; fall back to another decoder instead of failing.
+        val renderers = DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+        return ExoPlayer.Builder(this, renderers)
+            .setMediaSourceFactory(msf)
+            .setLoadControl(loadControl)
             .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
                 // A fixed refresh rate chosen in Settings › Display wins over the video's own frame rate.
                 if (NymApp.get(this@PlayerActivity).settings.refreshRate != "auto")
                     videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+                // handleAudioFocus = true: pauses for calls / other media, ducks for notifications.
                 setAudioAttributes(androidx.media3.common.AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+                videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
                 addListener(object : Player.Listener {
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                         val i = currentMediaItemIndex
@@ -196,6 +227,7 @@ class PlayerActivity : ComponentActivity() {
             sources = emptyList()
             orientationDecided = false
             val p = player ?: return
+            currentAudio = null; canDownload = false
             p.setMediaItems(qUrls.mapIndexed { k, u -> item(u, titles.getOrNull(k)) }, start, savedPosition(qUrls[start]))
             queueSize = qUrls.size
             videoTitle = titles.getOrNull(start) ?: "Video"; currentUrl = qUrls[start]
@@ -205,6 +237,8 @@ class PlayerActivity : ComponentActivity() {
         }
         val url = i.getStringExtra(EXTRA_URL) ?: i.dataString ?: run { if (player?.mediaItemCount == 0) finish(); return }
         queueTitles = emptyList(); queueSize = 1
+        currentAudio = i.getStringExtra(EXTRA_AUDIO_URL)?.takeIf { it.startsWith("http") }
+        canDownload = i.getBooleanExtra(EXTRA_CAN_DOWNLOAD, false) && url.startsWith("http")
         videoTitle = i.getStringExtra(EXTRA_TITLE) ?: Uri.parse(url).lastPathSegment ?: "Video"
         val labels = i.getStringArrayExtra(EXTRA_SOURCE_LABELS)
         val urls = i.getStringArrayExtra(EXTRA_SOURCE_URLS)
@@ -248,9 +282,41 @@ class PlayerActivity : ComponentActivity() {
     fun play(url: String, positionMs: Long) {
         val p = player ?: return
         currentUrl = url
-        p.setMediaItem(item(url, videoTitle), positionMs)
+        val audio = currentAudio
+        val msf = mediaSourceFactory
+        if (audio != null && msf != null) {
+            // Split streams: video-only + audio-only, played in sync as one source.
+            val v = msf.createMediaSource(item(url, videoTitle))
+            val a = msf.createMediaSource(MediaItem.Builder().setUri(audio).setMediaId(audio).build())
+            p.setMediaSource(MergingMediaSource(true, true, v, a), positionMs)
+        } else p.setMediaItem(item(url, videoTitle), positionMs)
         p.prepare()
         p.playWhenReady = true
+    }
+
+    /** True when the ⋮ menu can download what is playing. */
+    val downloadable: Boolean get() = canDownload && !com.nymbrows.browser.core.MediaPairing.isExcluded(currentUrl)
+
+    /** ⋮ › Download: saves the playing video (with its audio muxed in) through NymBrows' download manager. */
+    fun downloadCurrent() {
+        if (!downloadable) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            androidx.core.app.ActivityCompat.requestPermissions(this, arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 41)
+            android.widget.Toast.makeText(this, "Allow storage access, then tap Download again", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val url = currentUrl
+        val hls = Regex("\\.m3u8(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(url)
+        val base = videoTitle.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), " ").replace(Regex("\\s+"), " ").trim().take(60).ifBlank { "video" }
+        val ext = if (hls || currentAudio != null) "mp4" else url.substringBefore('?').substringAfterLast('.', "mp4").lowercase().takeIf { it.length in 2..4 } ?: "mp4"
+        val task = com.nymbrows.browser.download.DlTask(
+            System.nanoTime(), url, videoTitle, "$base.$ext", hls, "", currentAudio, false, "Saved",
+            intent.getStringExtra(EXTRA_UA), intent.getStringExtra(EXTRA_REFERER), intent.getStringExtra(EXTRA_COOKIE), intent.getStringExtra(EXTRA_REFERER),
+            mime = if (ext == "webm") "video/webm" else "video/mp4",
+        )
+        com.nymbrows.browser.download.DownloadEngine.enqueue(this, task)
+        android.widget.Toast.makeText(this, "Downloading ${task.fileName}", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     fun switchSource(url: String) {
@@ -456,10 +522,23 @@ class PlayerActivity : ComponentActivity() {
                     Aspect.FILL -> if (va > ca) ch * va to ch else cw to cw / va
                     Aspect.STRETCH -> cw to ch
                 }
+                // SurfaceView-based PlayerView (no built-in controller: the controls are ours). A SurfaceView
+                // composes on the hardware overlay, uses less power than a TextureView and survives rotation:
+                // the activity handles configuration changes itself, so the player and surface are kept.
+                // Zoom resizes the view (SurfaceViews ignore view scale transforms).
                 AndroidView(
-                    factory = { ctx -> TextureView(ctx).also { p.setVideoTextureView(it) } },
-                    onRelease = { p.clearVideoTextureView(it) },
-                    modifier = Modifier.requiredSize(w, h).graphicsLayer { scaleX = zoom; scaleY = zoom },
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                            setKeepContentOnPlayerReset(true)
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            runCatching { setEnableComposeSurfaceSyncWorkaround(true) }
+                            player = p
+                        }
+                    },
+                    onRelease = { it.player = null },
+                    modifier = Modifier.requiredSize(w * zoom, h * zoom),
                 )
                 if (v.width == 0 && p.videoFormat == null && !buffering && error == null) {
                     Icon(Icons.Rounded.MusicNote, null, Modifier.size(96.dp), tint = Color.White.copy(alpha = 0.5f))
@@ -524,17 +603,18 @@ class PlayerActivity : ComponentActivity() {
                         CtlIcon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") { act.finish() }
                         Text(act.videoTitle, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(horizontal = 6.dp))
+                        // Landscape has room for the track pickers in the bar; portrait keeps them in the ⋮ menu's reach.
+                        val wide = LocalConfiguration.current.screenWidthDp >= 600 ||
+                            LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
                         QualityMenu(act, p, tracks) { interaction++; toast = it }
-                        TrackMenu(p, tracks, C.TRACK_TYPE_AUDIO, Icons.Rounded.Audiotrack, "Audio track") { interaction++; toast = it }
-                        TrackMenu(p, tracks, C.TRACK_TYPE_TEXT, Icons.Rounded.ClosedCaption, "Subtitles") { interaction++; toast = it }
-                        SpeedMenu(speed) { s -> speed = s; p.setPlaybackSpeed(s); interaction++; toast = "Speed ${fmtSpeed(s)}" }
-                        val st = NymApp.get(act).settings
-                        CtlIcon(Icons.Rounded.Headphones, if (st.backgroundPlay) "Background play on" else "Background play off",
-                            tint = if (st.backgroundPlay) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.6f)) {
-                            st.backgroundPlay = !st.backgroundPlay; interaction++
-                            toast = if (st.backgroundPlay) "Keeps playing in background" else "Pauses in background"
+                        if (wide) {
+                            TrackMenu(p, tracks, C.TRACK_TYPE_AUDIO, Icons.Rounded.Audiotrack, "Audio track") { interaction++; toast = it }
+                            TrackMenu(p, tracks, C.TRACK_TYPE_TEXT, Icons.Rounded.ClosedCaption, "Subtitles") { interaction++; toast = it }
                         }
                         if (com.nymbrows.browser.ui.pipAvailable) CtlIcon(Icons.Rounded.PictureInPictureAlt, "Picture-in-picture") { act.enterPip() }
+                        MoreMenu(act, p, tracks, speed, wide,
+                            onSpeed = { s -> speed = s; p.setPlaybackSpeed(s); interaction++; toast = "Speed ${fmtSpeed(s)}" },
+                            onMessage = { interaction++; toast = it })
                     }
 
                     // center
@@ -573,13 +653,23 @@ class PlayerActivity : ComponentActivity() {
                     // bottom
                     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().windowInsetsPadding(WindowInsets.displayCutout).padding(horizontal = 16.dp, vertical = 8.dp)) {
                         var dragging by remember { mutableStateOf<Float?>(null) }
+                        var lastScrub by remember { mutableLongStateOf(0L) }
                         val frac = if (duration > 0) position.toFloat() / duration else 0f
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(fmt(dragging?.let { (it * duration).toLong() } ?: position), color = Color.White, fontSize = 12.sp)
                             Slider(
                                 value = (dragging ?: frac).coerceIn(0f, 1f),
-                                onValueChange = { dragging = it; interaction++ },
-                                onValueChangeFinished = { dragging?.let { p.seekTo((it * duration).toLong()) }; dragging = null },
+                                onValueChange = {
+                                    dragging = it; interaction++
+                                    // Live scrubbing: jump to the nearest keyframe while dragging (fast, smooth preview)…
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (now - lastScrub > 120 && duration > 0) { lastScrub = now; p.setSeekParameters(SeekParameters.CLOSEST_SYNC); p.seekTo((it * duration).toLong()) }
+                                },
+                                onValueChangeFinished = {
+                                    // …and land exactly where the finger stopped.
+                                    p.setSeekParameters(SeekParameters.DEFAULT)
+                                    dragging?.let { p.seekTo((it * duration).toLong()) }; dragging = null
+                                },
                                 enabled = duration > 0,
                                 modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = MaterialTheme.colorScheme.primary, inactiveTrackColor = Color.White.copy(alpha = 0.3f)),
@@ -618,20 +708,55 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    /** ⋮ menu: Download, playback speed, background play, and (in portrait) audio track / subtitles. */
     @Composable
-    private fun SpeedMenu(speed: Float, onSpeed: (Float) -> Unit) {
+    private fun MoreMenu(act: PlayerActivity, p: ExoPlayer, tracks: Tracks, speed: Float, wide: Boolean, onSpeed: (Float) -> Unit, onMessage: (String) -> Unit) {
         var open by remember { mutableStateOf(false) }
+        var page by remember { mutableIntStateOf(0) } // 0 main, 1 speed, 2 audio, 3 subtitles
+        val st = NymApp.get(act).settings
         Box {
-            Box(Modifier.height(46.dp).clip(RoundedCornerShape(50)).clickable { open = true }.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Speed, "Playback speed", tint = Color.White, modifier = Modifier.size(22.dp))
-                    if (speed != 1f) { Spacer(Modifier.width(4.dp)); Text(fmtSpeed(speed), color = Color.White, fontSize = 12.sp) }
-                }
-            }
+            CtlIcon(Icons.Rounded.MoreVert, "More options") { page = 0; open = true }
             DropdownMenu(open, { open = false }) {
-                listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f).forEach { s ->
-                    DropdownMenuItem(text = { Text(if (s == 1f) "Normal" else fmtSpeed(s)) }, onClick = { onSpeed(s); open = false },
-                        trailingIcon = { if (s == speed) Icon(Icons.Rounded.Check, null) })
+                when (page) {
+                    0 -> {
+                        if (act.downloadable) DropdownMenuItem(text = { Text(if (act.currentAudio != null) "Download (video + audio)" else "Download") },
+                            leadingIcon = { Icon(Icons.Rounded.Download, null) }, onClick = { open = false; act.downloadCurrent() })
+                        DropdownMenuItem(text = { Text("Playback speed · ${if (speed == 1f) "Normal" else fmtSpeed(speed)}") },
+                            leadingIcon = { Icon(Icons.Rounded.Speed, null) }, onClick = { page = 1 })
+                        if (!wide) {
+                            if (tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.sumOf { g -> (0 until g.length).count { g.isTrackSupported(it) } } > 1)
+                                DropdownMenuItem(text = { Text("Audio track") }, leadingIcon = { Icon(Icons.Rounded.Audiotrack, null) }, onClick = { page = 2 })
+                            if (tracks.groups.any { it.type == C.TRACK_TYPE_TEXT })
+                                DropdownMenuItem(text = { Text("Subtitles") }, leadingIcon = { Icon(Icons.Rounded.ClosedCaption, null) }, onClick = { page = 3 })
+                        }
+                        DropdownMenuItem(text = { Text(if (st.backgroundPlay) "Background play: on" else "Background play: off") },
+                            leadingIcon = { Icon(Icons.Rounded.Headphones, null) }, onClick = {
+                                st.backgroundPlay = !st.backgroundPlay; open = false
+                                onMessage(if (st.backgroundPlay) "Keeps playing in background" else "Pauses in background")
+                            })
+                    }
+                    1 -> listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f).forEach { sp ->
+                        DropdownMenuItem(text = { Text(if (sp == 1f) "Normal" else fmtSpeed(sp)) }, onClick = { onSpeed(sp); open = false },
+                            trailingIcon = { if (sp == speed) Icon(Icons.Rounded.Check, null) })
+                    }
+                    else -> {
+                        val type = if (page == 2) C.TRACK_TYPE_AUDIO else C.TRACK_TYPE_TEXT
+                        if (type == C.TRACK_TYPE_TEXT) DropdownMenuItem(text = { Text("Off") }, onClick = {
+                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                            open = false; onMessage("Subtitles off")
+                        })
+                        tracks.groups.filter { it.type == type }.forEach { g ->
+                            (0 until g.length).filter { g.isTrackSupported(it) }.forEach { i ->
+                                val f = g.getTrackFormat(i)
+                                val label = f.label ?: f.language?.let { runCatching { java.util.Locale.forLanguageTag(it).displayName }.getOrNull() }?.takeIf { it.isNotBlank() } ?: "Track ${i + 1}"
+                                DropdownMenuItem(text = { Text(label) }, trailingIcon = { if (g.isTrackSelected(i)) Icon(Icons.Rounded.Check, null) }, onClick = {
+                                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(type, false)
+                                        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
+                                    open = false; onMessage(label)
+                                })
+                            }
+                        }
+                    }
                 }
             }
         }

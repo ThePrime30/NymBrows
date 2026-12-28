@@ -9,19 +9,48 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
 /**
- * User agents that match stock Chrome instead of Android WebView: no "; wv", no "Version/4.0",
- * no device build id (Chrome's reduced UA uses "Android 10; K"), and the real Chrome major version
- * of the installed WebView. Google's sign-in uses these markers to refuse embedded browsers.
+ * User-agent policy (v1.5.2).
+ *
+ * Every page gets the engine's real, native Android WebView user agent and its untouched Client Hints
+ * (Sec-CH-UA, navigator.userAgentData). The UA string, the brands and the versions therefore always
+ * agree with what the engine really is. A spoofed Chrome UA that disagrees with the engine made
+ * YouTube cut playback ("Something went wrong") and made GitHub's bot check block sign-in.
+ *
+ * Two exceptions, each internally consistent (UA string, brands, full version, platform and mobile
+ * flag all describe the same browser, with the installed engine's real Chromium version):
+ *  - Google's own sign-in pages get a Chrome-like UA (Google refuses embedded-browser sign-in);
+ *  - "Desktop site" (and YouTube's embed-error fallback) gets a desktop Chrome UA.
  */
 object UserAgents {
+    enum class Profile { NATIVE, CHROME, DESKTOP }
+
     @Volatile private var major: String? = null
     @Volatile private var full: String? = null
+    @Volatile private var nativeUa: String? = null
+    @Volatile private var nativeMeta: UserAgentMetadata? = null
+    @Volatile private var metaCaptured = false
+
+    /** The engine's own user agent, unchanged. */
+    fun native(ctx: Context): String {
+        nativeUa?.let { return it }
+        val ua = runCatching { WebSettings.getDefaultUserAgent(ctx) }.getOrNull()
+            ?: "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36"
+        nativeUa = ua
+        return ua
+    }
 
     private fun versions(ctx: Context): Pair<String, String> {
         major?.let { return it to (full ?: "$it.0.0.0") }
+        val uaVer = runCatching { chromeVersionIn(native(ctx)) }.getOrNull()
         val pkgVer = runCatching { WebViewCompat.getCurrentWebViewPackage(ctx)?.versionName }.getOrNull()
-        val uaVer = runCatching { chromeVersionIn(WebSettings.getDefaultUserAgent(ctx)) }.getOrNull()
-        val f = (pkgVer?.takeIf { Regex("^\\d+\\.").containsMatchIn(it) } ?: uaVer ?: "131.0.0.0").substringBefore(' ')
+            ?.substringBefore(' ')?.takeIf { Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$").matches(it) }
+        // The UA's major is the truth; the package version only adds the full build number when it agrees.
+        val f = when {
+            uaVer != null && pkgVer != null && pkgVer.substringBefore('.') == uaVer.substringBefore('.') -> pkgVer
+            uaVer != null -> uaVer
+            pkgVer != null -> pkgVer
+            else -> "131.0.0.0"
+        }
         val m = f.substringBefore('.').ifBlank { "131" }
         major = m; full = f
         return m to f
@@ -37,39 +66,88 @@ object UserAgents {
     /** Chrome version from a WebView UA or package version ("131.0.6778.39"); null when absent. */
     fun chromeVersionIn(ua: String): String? = Regex("Chrome/([\\d.]+)").find(ua)?.groupValues?.get(1)
 
-    fun mobile(ctx: Context): String = build(versions(ctx).first, false)
+    /** Pure policy (unit-tested): which UA profile a URL gets. */
+    fun profileFor(url: String?, desktop: Boolean): Profile = when {
+        desktop -> Profile.DESKTOP
+        AuthHosts.isGoogleSignIn(url) -> Profile.CHROME
+        else -> Profile.NATIVE
+    }
+
+    /** UA string for downloads / probes / the player: the native one (matches what the page itself sent). */
+    fun mobile(ctx: Context): String = native(ctx)
     fun desktop(ctx: Context): String = build(versions(ctx).first, true)
+    fun forProfile(ctx: Context, p: Profile): String = when (p) {
+        Profile.NATIVE -> native(ctx)
+        Profile.CHROME -> build(versions(ctx).first, false)
+        Profile.DESKTOP -> build(versions(ctx).first, true)
+    }
+
+    /** Back-compat entry point: native UA (or desktop when asked). */
+    fun apply(ctx: Context, s: WebSettings, desktop: Boolean) {
+        applyProfile(ctx, s, if (desktop) Profile.DESKTOP else Profile.NATIVE)
+    }
 
     /**
-     * Applies the Chrome-like UA string plus the matching client hints (Sec-CH-UA brands say
-     * "Google Chrome" instead of "Android WebView"), and drops the X-Requested-With header.
+     * Applies the UA for [url] to [s]. Returns true when the UA string changed (the caller then
+     * restarts a pending navigation so its request carries the new UA).
      */
+    fun applyFor(ctx: Context, s: WebSettings, url: String?, desktop: Boolean): Boolean =
+        applyProfile(ctx, s, profileFor(url, desktop))
+
     @android.annotation.SuppressLint("RequiresFeature") // guarded by isFeatureSupported checks
-    fun apply(ctx: Context, s: WebSettings, desktop: Boolean) {
-        s.userAgentString = if (desktop) desktop(ctx) else mobile(ctx)
+    fun applyProfile(ctx: Context, s: WebSettings, p: Profile): Boolean {
+        val metaOk = runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA) }.getOrDefault(false)
+        // Remember the engine's own Client Hints once (read from settings that were never overridden).
+        if (metaOk && !metaCaptured) {
+            runCatching {
+                if (s.userAgentString == native(ctx)) { nativeMeta = WebSettingsCompat.getUserAgentMetadata(s); metaCaptured = true }
+            }
+        }
+        val ua = forProfile(ctx, p)
+        val changed = s.userAgentString != ua
+        if (changed) s.userAgentString = ua
         runCatching {
             // Feature name as a literal: the constant is library-restricted in webkit 1.12.
             if (WebViewFeature.isFeatureSupported("REQUESTED_WITH_HEADER_ALLOW_LIST"))
                 WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, emptySet())
         }
-        runCatching {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-                val (m, f) = versions(ctx)
-                val brands = listOf(
-                    UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium").setMajorVersion(m).setFullVersion(f).build(),
-                    UserAgentMetadata.BrandVersion.Builder().setBrand("Google Chrome").setMajorVersion(m).setFullVersion(f).build(),
-                    UserAgentMetadata.BrandVersion.Builder().setBrand("Not_A Brand").setMajorVersion("24").setFullVersion("24.0.0.0").build(),
-                )
-                val md = UserAgentMetadata.Builder()
-                    .setBrandVersionList(brands)
-                    .setFullVersion(f)
-                    .setPlatform(if (desktop) "Linux" else "Android")
-                    .setPlatformVersion(if (desktop) "" else Build.VERSION.RELEASE ?: "10")
-                    .setMobile(!desktop)
-                    .setModel(if (desktop) "" else "K")
-                    .build()
-                WebSettingsCompat.setUserAgentMetadata(s, md)
+        if (metaOk) runCatching {
+            when (p) {
+                Profile.NATIVE -> {
+                    val md = nativeMeta ?: run {
+                        // Same shape as the engine's defaults: Android WebView brands, real version.
+                        val (m, f) = versions(ctx)
+                        UserAgentMetadata.Builder()
+                            .setBrandVersionList(listOf(
+                                UserAgentMetadata.BrandVersion.Builder().setBrand("Android WebView").setMajorVersion(m).setFullVersion(f).build(),
+                                UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium").setMajorVersion(m).setFullVersion(f).build(),
+                                UserAgentMetadata.BrandVersion.Builder().setBrand("Not_A Brand").setMajorVersion("24").setFullVersion("24.0.0.0").build(),
+                            ))
+                            .setFullVersion(f).setPlatform("Android").setPlatformVersion(Build.VERSION.RELEASE ?: "10")
+                            .setMobile(true).setModel(Build.MODEL ?: "").build()
+                    }
+                    WebSettingsCompat.setUserAgentMetadata(s, md)
+                }
+                else -> {
+                    val (m, f) = versions(ctx)
+                    val desktop = p == Profile.DESKTOP
+                    val brands = listOf(
+                        UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium").setMajorVersion(m).setFullVersion(f).build(),
+                        UserAgentMetadata.BrandVersion.Builder().setBrand("Google Chrome").setMajorVersion(m).setFullVersion(f).build(),
+                        UserAgentMetadata.BrandVersion.Builder().setBrand("Not_A Brand").setMajorVersion("24").setFullVersion("24.0.0.0").build(),
+                    )
+                    val md = UserAgentMetadata.Builder()
+                        .setBrandVersionList(brands)
+                        .setFullVersion(f)
+                        .setPlatform(if (desktop) "Linux" else "Android")
+                        .setPlatformVersion(if (desktop) "" else Build.VERSION.RELEASE ?: "10")
+                        .setMobile(!desktop)
+                        .setModel(if (desktop) "" else "K")
+                        .build()
+                    WebSettingsCompat.setUserAgentMetadata(s, md)
+                }
             }
         }
+        return changed
     }
 }

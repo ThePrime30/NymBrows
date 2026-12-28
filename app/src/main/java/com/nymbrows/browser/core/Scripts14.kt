@@ -8,6 +8,44 @@ object Scripts14 {
     private fun q(s: String) = JSONObject.quote(s)
 
     /**
+     * Pure black websites (v1.5.2). A page that is already dark (its own dark mode) gets a true #000
+     * background on <html>, <body> and its large near-black layout containers; a light page is turned
+     * black with a colour-matrix inversion (images and video are inverted back). One pass per load or
+     * navigation: no observers, no timers.
+     */
+    val PURE_BLACK_ON = """
+        (function(){try{
+          var d=document,root=d.documentElement;if(!root)return;
+          function lum(c){var m=String(c||'').match(/[\d.]+/g);if(!m||m.length<3)return null;var a=m.length>3?parseFloat(m[3]):1;if(a<0.5)return null;
+            return 0.2126*m[0]+0.7152*m[1]+0.0722*m[2];}
+          function css(id,t){var s=d.getElementById(id);if(!s){s=d.createElement('style');s.id=id;(d.head||root).appendChild(s);}if(s.textContent!==t)s.textContent=t;}
+          function drop(id){var s=d.getElementById(id);if(s)s.remove();}
+          if(!d.body)return;
+          var inv=!!d.getElementById('__nym_pb_inv');
+          var b=lum(getComputedStyle(d.body).backgroundColor);if(b==null)b=lum(getComputedStyle(root).backgroundColor);
+          var sch=getComputedStyle(root).colorScheme||'';
+          var dark=b!=null?b<90:(/dark/.test(sch));
+          if(inv&&!dark){return;}
+          if(dark){drop('__nym_pb_inv');
+            css('__nym_pb','html,body{background-color:#000!important}.__nymBlk{background-color:#000!important}');
+            var l=d.querySelectorAll('body>*,body>*>*,body>*>*>*,body>*>*>*>*,header,nav,main,footer,[role=banner],[role=navigation],[role=main]');
+            var W=innerWidth||1;
+            for(var i=0;i<l.length&&i<700;i++){var e=l[i];if(e.classList.contains('__nymBlk'))continue;var t=e.tagName;
+              if(t==='IMG'||t==='VIDEO'||t==='CANVAS'||t==='IFRAME'||t==='SCRIPT'||t==='STYLE')continue;
+              var v=lum(getComputedStyle(e).backgroundColor);if(v==null||v>=48)continue;
+              if(e.offsetWidth>=W*0.6)e.classList.add('__nymBlk');}
+          }else{drop('__nym_pb');
+            css('__nym_pb_inv','html{filter:invert(1) hue-rotate(180deg)!important;background-color:#fff!important}'+
+              'img,video,picture,canvas,iframe,embed,object,svg image,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important}');}
+        }catch(e){}})();
+    """.trimIndent()
+
+    val PURE_BLACK_OFF = """
+        (function(){try{['__nym_pb','__nym_pb_inv'].forEach(function(id){var s=document.getElementById(id);if(s)s.remove();});
+          document.querySelectorAll('.__nymBlk').forEach(function(e){e.classList.remove('__nymBlk');});}catch(e){}})();
+    """.trimIndent()
+
+    /**
      * Reports the colour at the very top of the page (for the status-bar strip) and at the bottom
      * (for navigation-bar icon contrast). Prefers the sampled element background, then <meta theme-color>,
      * then body/html background. Re-checks after scrolling stops, on resize and when the theme changes.
@@ -24,7 +62,7 @@ object Scripts14 {
           function hex(o){return '#'+[o.r,o.g,o.b].map(function(x){x=Math.max(0,Math.min(255,Math.round(x)));return (x<16?'0':'')+x.toString(16);}).join('');}
           function bgAt(x,y){if(!document.elementsFromPoint)return null;var els=document.elementsFromPoint(x,y);
             for(var i=0;i<els.length&&i<25;i++){var e=els[i];if(e.id==='__nym_spacer')continue;var cs=getComputedStyle(e);
-              if(cs.visibility==='hidden'||parseFloat(cs.opacity)<0.5)continue;var p=parse(cs.backgroundColor);if(p&&p.a>=0.5)return p;}
+              if(cs.visibility==='hidden'||parseFloat(cs.opacity)<0.5)continue;if((cs.backdropFilter&&cs.backdropFilter!=='none')||(cs.webkitBackdropFilter&&cs.webkitBackdropFilter!=='none'))continue;var p=parse(cs.backgroundColor);if(p&&p.a>=0.9)return p;}
             return null;}
           function meta(){var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++){var md=ms[i].getAttribute('media');
               if(!md||matchMedia(md).matches){var c=norm(ms[i].getAttribute('content')||'');if(c&&c.a>=0.5)return c;}}return null;}
@@ -79,15 +117,41 @@ object Scripts14 {
      * remembers the last touch (for the element picker and long-press on videos) and reports when
      * media metadata loads (so the media scan can run again).
      */
+    /**
+     * Video watcher (document start, all frames). Reports the ACTIVE video: the one that is playing, visible
+     * and big enough. For MSE players (Instagram, Facebook) it also learns which stream URLs feed each
+     * <video>: fetch / XHR responses are tagged with their URL and SourceBuffer.appendBuffer maps them to the
+     * MediaSource behind the element's blob: URL (one video and one audio URL per player). All hooks are
+     * O(1) per call; there is no MutationObserver and no timer. Skipped on YouTube (never downloadable).
+     */
     val VIDEO_WATCH = """
         (function(){try{
           if(window.__nymVW||!window.NymBridge)return;window.__nymVW=1;
-          var cur=null,onVid=false;
-          function big(v){try{var r=v.getBoundingClientRect();return r.width>=180&&r.height>=100;}catch(e){return false;}}
+          var YT=/(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(location.hostname);
+          var cur=null,onVid=false,blobs=new Map(),tag=new WeakMap();
+          if(!YT){try{
+            var rab=Response.prototype.arrayBuffer;
+            Response.prototype.arrayBuffer=function(){var u=this.url;return rab.call(this).then(function(b){try{if(u&&b)tag.set(b,u);}catch(e){}return b;});};
+            var xs=XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send=function(){try{if(!this.__nymT){this.__nymT=1;this.addEventListener('load',function(){try{
+              if(this.responseType==='arraybuffer'&&this.response)tag.set(this.response,this.responseURL);}catch(e){}});}}catch(e){}return xs.apply(this,arguments);};
+            var cou=URL.createObjectURL;
+            URL.createObjectURL=function(o){var r=cou.apply(this,arguments);try{if(window.MediaSource&&o instanceof MediaSource){blobs.set(r,o);if(blobs.size>40)blobs.delete(blobs.keys().next().value);}}catch(e){}return r;};
+            if(window.MediaSource){var asb=MediaSource.prototype.addSourceBuffer;
+              MediaSource.prototype.addSourceBuffer=function(mime){var sb=asb.apply(this,arguments);try{sb.__nymMs=this;sb.__nymK=/^audio/i.test(String(mime||''))?'a':'v';if(!this.__nymS)this.__nymS={v:'',a:''};}catch(e){}return sb;};}
+            if(window.SourceBuffer){var ab=SourceBuffer.prototype.appendBuffer;
+              SourceBuffer.prototype.appendBuffer=function(d){try{var ms=this.__nymMs;if(ms&&d){var u=tag.get(d.buffer||d)||tag.get(d);
+                if(u&&ms.__nymS&&ms.__nymS[this.__nymK]!==u){ms.__nymS[this.__nymK]=u;if(cur&&blobs.get(cur.currentSrc||cur.src)===ms)report(cur);}}}catch(e){}return ab.apply(this,arguments);};}
+          }catch(e){}}
+          function visible(v){try{var r=v.getBoundingClientRect();if(r.width<160||r.height<90)return false;
+            var vh=innerHeight||1,vw=innerWidth||1;var h=Math.min(r.bottom,vh)-Math.max(r.top,0),w=Math.min(r.right,vw)-Math.max(r.left,0);
+            return h>0&&w>0&&(h*w)>=0.4*Math.min(r.width*r.height,vw*vh);}catch(e){return false;}}
           function info(v){var s=v.currentSrc||v.src||'';var list=[];try{v.querySelectorAll('source').forEach(function(x){if(x.src)list.push(x.src);});}catch(e){}
+            var st=null;try{var ms=blobs.get(s);st=ms&&ms.__nymS;}catch(e){}
             return JSON.stringify({src:s,sources:list,time:v.currentTime||0,dur:isFinite(v.duration)?v.duration:0,w:v.videoWidth||0,h:v.videoHeight||0,
-              title:document.title||'',page:location.href,top:window===window.top,muted:!!v.muted});}
-          document.addEventListener('playing',function(e){var v=e.target;if(!v||v.tagName!=='VIDEO'||!big(v))return;cur=v;
+              title:document.title||'',page:location.href,top:window===window.top,muted:!!v.muted,vurl:st?st.v:'',aurl:st?st.a:''});}
+          var rq=0;function report(v){if(rq)return;rq=setTimeout(function(){rq=0;try{if(cur===v)NymBridge.onVideoPlaying(info(v));}catch(x){}},250);}
+          document.addEventListener('playing',function(e){var v=e.target;if(!v||v.tagName!=='VIDEO'||!visible(v))return;cur=v;
             try{NymBridge.onVideoPlaying(info(v));}catch(x){}},true);
           function stopped(e){var v=e.target;if(v!==cur)return;setTimeout(function(){if(cur===v&&(v.paused||v.ended||!v.isConnected)){try{NymBridge.onVideoPaused();}catch(x){}}},1800);}
           document.addEventListener('pause',stopped,true);document.addEventListener('ended',stopped,true);
@@ -96,8 +160,9 @@ object Scripts14 {
           document.addEventListener('touchstart',function(e){try{var t=e.touches[0];window.__nymLT=e.target;window.__nymLX=t.clientX;window.__nymLY=t.clientY;
               var v=false;var els=document.elementsFromPoint(t.clientX,t.clientY);for(var i=0;i<els.length&&i<12;i++){if(els[i].tagName==='VIDEO'){v=true;window.__nymLV=els[i];break;}}
               if(v!==onVid){onVid=v;NymBridge.onTouchVideo(v);}}catch(x){}},{capture:true,passive:true});
-          window.__nymVideoState=function(){var v=cur;if(!v||!v.isConnected){var vs=[].slice.call(document.querySelectorAll('video'));v=vs.find(function(x){return !x.paused;})||vs[0];}
-            return v?info(v):'null';};
+          function active(){var vs=[].slice.call(document.querySelectorAll('video'));
+            return vs.find(function(x){return !x.paused&&!x.ended&&visible(x);})||(cur&&cur.isConnected?cur:null)||vs.find(function(x){return !x.paused;})||vs.find(visible)||vs[0];}
+          window.__nymVideoState=function(){var v=active();return v?info(v):'null';};
           window.__nymVideoPause=function(){try{document.querySelectorAll('video').forEach(function(v){v.pause();});}catch(e){}};
           window.__nymLongVideo=function(){var v=window.__nymLV;return v?info(v):'null';};
         }catch(e){}})();

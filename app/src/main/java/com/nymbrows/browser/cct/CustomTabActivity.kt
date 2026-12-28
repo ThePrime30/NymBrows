@@ -105,6 +105,7 @@ class CustomTabActivity : ComponentActivity() {
         val wv = createWebView()
         stack.add(wv)
         url = start; title = UrlUtil.display(start)
+        UserAgents.applyFor(this, wv.settings, start, false)
         wv.loadUrl(start)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { back() }
@@ -122,7 +123,7 @@ class CustomTabActivity : ComponentActivity() {
         val u = intent.dataString ?: return
         readIntent(intent)
         while (stack.size > 1) closeTop()
-        stack.firstOrNull()?.loadUrl(u)
+        stack.firstOrNull()?.let { w -> UserAgents.applyFor(this, w.settings, u, false); w.loadUrl(u) }
     }
 
     private fun notify(event: Int) {
@@ -263,6 +264,11 @@ class CustomTabActivity : ComponentActivity() {
                 if (request.isRedirectCompat() || !request.hasGesture()) handedOff()
                 return true
             }
+            // Native WebView UA everywhere, Chrome-like UA only on Google sign-in: switch before the request goes out.
+            if (request.isForMainFrame && u.startsWith("http") && UserAgents.applyFor(this@CustomTabActivity, view.settings, u, false) &&
+                (request.method ?: "GET").equals("GET", true)) {
+                view.loadUrl(u); return true
+            }
             return false
         }
 
@@ -270,7 +276,7 @@ class CustomTabActivity : ComponentActivity() {
             val u = request.url.toString()
             if (request.isForMainFrame || !u.startsWith("http")) return null
             val page = pageUrl
-            if (AuthHosts.isSignIn(page)) return null // never touch sign-in pages
+            if (AuthHosts.isTrusted(page) || AuthHosts.isTrusted(u)) return null // never touch sign-in / trusted sites
             val s = app.settings
             val host = UrlUtil.host(page)
             if (!s.isShieldOn(host)) return null
@@ -284,6 +290,7 @@ class CustomTabActivity : ComponentActivity() {
                 return
             }
             pageUrl = u
+            if (u.startsWith("http")) UserAgents.applyFor(this@CustomTabActivity, view.settings, u, false)
             if (view === stack.lastOrNull()) { url = u; loading = true }
             googleBlocked = AuthHosts.isGoogleRejected(u)
             if (AuthHosts.isGoogleSignIn(u) && !googleBlocked) lastGoogleUrl = u

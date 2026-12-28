@@ -9,4 +9,8 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+    <!-- WebView context theme for "Pure black websites": a dark theme, so pages see prefers-color-scheme: dark. -->
+    <style name="Theme.NymBrows.WebDark" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
 </resources>

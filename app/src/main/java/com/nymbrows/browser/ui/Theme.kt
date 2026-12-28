@@ -96,12 +96,13 @@ fun isDark(settings: Settings): Boolean = when (settings.themeMode) {
 
 @Composable
 fun NymTheme(settings: Settings, forceDark: Boolean = false, content: @Composable () -> Unit) {
-    val dark = forceDark || isDark(settings)
+    val dark = forceDark || settings.pureBlackUi || isDark(settings)
+    val amoled = settings.amoled || settings.pureBlackUi
     val ctx = LocalContext.current
     var scheme = if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-    } else schemeFromAccent(Color(settings.accentColor), dark, settings.amoled)
-    if (dark && settings.amoled && settings.dynamicColor) {
+    } else schemeFromAccent(Color(settings.accentColor), dark, amoled)
+    if (dark && amoled && settings.dynamicColor) {
         scheme = scheme.copy(background = Color.Black, surface = Color.Black, surfaceContainerLowest = Color.Black,
             surfaceContainerLow = Color(0xFF070707), surfaceContainer = Color(0xFF0E0E0E))
     }

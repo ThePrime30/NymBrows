@@ -48,72 +48,80 @@ object Scripts {
     """.trimIndent()
 
     /**
-     * YouTube ad scriptlet (document start, like uBlock/Brave): prunes ad fields from the player /
-     * next / browse JSON (JSON.parse, fetch, XHR and ytInitialPlayerResponse), skips or fast-forwards
-     * any ad that still plays, and hides ad renderers. Re-applies on SPA navigation.
+     * YouTube ad scriptlet (document start), v1.5.2 "gentle" version: only removes the ad fields from the
+     * player / page JSON as it is parsed (JSON.parse, ytInitialPlayerResponse, ytInitialData) and hides ad
+     * renderers with CSS. It no longer rewrites fetch / XHR responses, never seeks inside the player and
+     * has no MutationObserver: an ad that still plays is muted and sped up until its Skip button appears.
      */
     val YOUTUBE_ADBLOCK = """
         (function(){try{
           if(window.__nymYT)return;window.__nymYT=1;
-          var KEYS=['adPlacements','playerAds','adSlots','adBreakHeartbeatParams','adBreakParams'];
-          var AD_ITEM=/adSlotRenderer|promotedSparklesWebRenderer|promotedVideoRenderer|displayAdRenderer|inFeedAdLayoutRenderer|bannerPromoRenderer|statementBannerRenderer|companionAdRenderer|searchPyvRenderer|adSlotMetadata/;
+          var KEYS=['adPlacements','playerAds','adSlots','adBreakHeartbeatParams'];
+          var AD_ITEM=/^(adSlotRenderer|promotedSparklesWebRenderer|promotedVideoRenderer|displayAdRenderer|inFeedAdLayoutRenderer|bannerPromoRenderer|statementBannerRenderer|companionAdRenderer|searchPyvRenderer)$/;
           function prune(o){try{if(!o||typeof o!=='object')return o;
             for(var i=0;i<KEYS.length;i++)if(KEYS[i] in o)delete o[KEYS[i]];
-            if(o.playerResponse)prune(o.playerResponse);
-            if(o.playerConfig&&o.playerConfig.adRequestConfig)delete o.playerConfig.adRequestConfig;}catch(e){}return o;}
-          function clean(o,d){if(!o||typeof o!=='object'||d>40)return;
+            if(o.playerResponse&&typeof o.playerResponse==='object')prune(o.playerResponse);}catch(e){}return o;}
+          function clean(o,d){if(!o||typeof o!=='object'||d>24)return;
             if(Array.isArray(o)){for(var i=o.length-1;i>=0;i--){var it=o[i];
                 if(it&&typeof it==='object'){var k=Object.keys(it)[0];
                   if(k&&AD_ITEM.test(k)){o.splice(i,1);continue;}
-                  var c=it.richItemRenderer&&it.richItemRenderer.content;if(c&&AD_ITEM.test(Object.keys(c)[0]||'')){o.splice(i,1);continue;}
-                  var c2=it.itemSectionRenderer&&it.itemSectionRenderer.contents;
-                  if(c2&&c2.length===1&&AD_ITEM.test(Object.keys(c2[0]||{})[0]||'')){o.splice(i,1);continue;}
-                }
+                  var c=it.richItemRenderer&&it.richItemRenderer.content;if(c&&AD_ITEM.test(Object.keys(c)[0]||'')){o.splice(i,1);continue;}}
                 clean(it,d+1);}return;}
-            for(var key in o){if(key==='playerAds'||key==='adPlacements'||key==='adSlots'){delete o[key];continue;}var v=o[key];if(v&&typeof v==='object')clean(v,d+1);}}
+            for(var key in o){var v=o[key];if(v&&typeof v==='object')clean(v,d+1);}}
           var jp=JSON.parse;
-          JSON.parse=function(){var r=jp.apply(this,arguments);try{if(r&&typeof r==='object'&&(r.adPlacements||r.playerAds||r.adSlots||r.playerResponse))prune(r);}catch(e){}return r;};
+          JSON.parse=function(){var r=jp.apply(this,arguments);try{if(r&&typeof r==='object'&&(r.adPlacements||r.playerAds||r.adSlots||(r.playerResponse&&typeof r.playerResponse==='object')))prune(r);}catch(e){}return r;};
           var ipr;try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,get:function(){return ipr;},set:function(v){ipr=prune(v);}});}catch(e){}
           var idata;try{Object.defineProperty(window,'ytInitialData',{configurable:true,get:function(){return idata;},set:function(v){try{clean(v,0);}catch(e){}idata=v;}});}catch(e){}
-          var API=/\/youtubei\/v1\/(player|next|browse|search|reel|get_watch)/;
-          var of=window.fetch;
-          if(of)window.fetch=function(input,init){var url=typeof input==='string'?input:(input&&input.url)||'';var p=of.apply(this,arguments);
-            if(!API.test(url))return p;
-            return p.then(function(res){return res.clone().text().then(function(t){try{var j=jp(t);prune(j);clean(j,0);
-              return new Response(JSON.stringify(j),{status:res.status,statusText:res.statusText,headers:res.headers});}catch(e){return res;}});});};
-          var xo=XMLHttpRequest.prototype.open;
-          XMLHttpRequest.prototype.open=function(m,u){this.__nymU=String(u||'');return xo.apply(this,arguments);};
-          ['responseText','response'].forEach(function(prop){
-            var d=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,prop);if(!d||!d.get)return;
-            Object.defineProperty(XMLHttpRequest.prototype,prop,{configurable:true,get:function(){var v=d.get.call(this);
-              if(this.__nymU&&API.test(this.__nymU)&&typeof v==='string'&&v){if(this.__nymC!==undefined&&this.__nymR===v)return this.__nymC;
-                try{var j=jp(v);prune(j);clean(j,0);this.__nymR=v;this.__nymC=JSON.stringify(j);return this.__nymC;}catch(e){}}
-              return v;}});});
           var CSS='ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-display-ad-renderer,'+
-            'ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-player-legacy-desktop-watch-ads-renderer,'+
-            'ytd-search-pyv-renderer,ytd-merch-shelf-renderer,#masthead-ad,#player-ads,#panels>ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"],'+
-            'ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),'+
+            'ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,'+
+            'ytd-search-pyv-renderer,#masthead-ad,#player-ads,'+
             'ytm-promoted-sparkles-web-renderer,ytm-promoted-sparkles-text-search-renderer,ytm-promoted-video-renderer,ytm-companion-ad-renderer,ytm-companion-slot,'+
-            'ad-slot-renderer,ytm-ad-slot-renderer,ytm-rich-item-renderer:has(ad-slot-renderer),ytm-item-section-renderer:has(ad-slot-renderer),ytm-paid-content-overlay-renderer,'+
-            '.ytp-ad-overlay-container,.ytp-ad-overlay-slot,.ytp-ad-message-container,.ytp-paid-content-overlay,.ytp-featured-product,.ytp-suggested-action,'+
-            'ytm-statement-banner-renderer,ytm-mealbar-promo-renderer,.ytd-mealbar-promo-renderer{display:none!important}';
+            'ad-slot-renderer,ytm-ad-slot-renderer,ytm-paid-content-overlay-renderer,'+
+            '.ytp-ad-overlay-container,.ytp-ad-overlay-slot,.ytp-paid-content-overlay,.ytp-featured-product,.ytp-suggested-action,'+
+            'ytm-statement-banner-renderer,ytm-mealbar-promo-renderer{display:none!important}';
           function style(){if(document.getElementById('__nym_yt'))return;var s=document.createElement('style');s.id='__nym_yt';s.textContent=CSS;(document.head||document.documentElement).appendChild(s);}
           style();
-          var SKIP='.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button,.ytm-skip-ad-button,button[class*="skip-ad"],.ytp-ad-overlay-close-button';
+          var SKIP='.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button,.ytm-skip-ad-button,button[class*="skip-ad"]';
           function tick(){try{
-            var ad=document.querySelector('.ad-showing,.ad-interrupting');var v=document.querySelector('video');
-            if(ad&&v){if(!v.__nymAd){v.__nymAd={m:v.muted,r:v.playbackRate};}v.muted=true;
-              if(isFinite(v.duration)&&v.duration>0&&v.currentTime<v.duration-0.1)v.currentTime=v.duration-0.05;
-              try{v.playbackRate=16;}catch(e){}}
-            else if(v&&v.__nymAd){v.muted=v.__nymAd.m;try{v.playbackRate=v.__nymAd.r||1;}catch(e){}v.__nymAd=null;}
-            var b=document.querySelector(SKIP);if(b){b.click();}
-            if(!document.getElementById('__nym_yt'))style();
+            if(document.visibilityState==='hidden')return;
+            var ad=document.querySelector('.ad-showing,.ad-interrupting');var v=ad&&(ad.querySelector('video')||document.querySelector('video'));
+            if(ad&&v){if(!v.__nymAd){v.__nymAd={m:v.muted,r:v.playbackRate||1};}v.muted=true;try{if(v.playbackRate<8)v.playbackRate=8;}catch(e){}}
+            else{var w=document.querySelector('video');if(w&&w.__nymAd){w.muted=w.__nymAd.m;try{w.playbackRate=w.__nymAd.r;}catch(e){}w.__nymAd=null;}}
+            if(ad){var b=document.querySelector(SKIP);if(b)b.click();}
           }catch(e){}}
-          setInterval(tick,300);
-          ['yt-navigate-finish','yt-page-data-updated','state-navigateend','popstate'].forEach(function(e){window.addEventListener(e,function(){style();tick();},true);});
-          document.addEventListener('DOMContentLoaded',function(){style();
-            var tq=0;function soon(){if(tq)return;tq=setTimeout(function(){tq=0;tick();},120);}
-            try{new MutationObserver(soon).observe(document.body,{attributes:true,attributeFilter:['class'],subtree:true});}catch(e){}});
+          setInterval(tick,500);
+          ['yt-navigate-finish','state-navigateend'].forEach(function(e){window.addEventListener(e,function(){style();},true);});
+          document.addEventListener('DOMContentLoaded',style);
+        }catch(e){}})();
+    """.trimIndent()
+
+    /**
+     * YouTube support (document start, YouTube only, independent of the ad blocker):
+     *  - solid header / bottom bar: YouTube's frosted-glass (translucent, backdrop-filter) top bar drew blank
+     *    or see-through while scrolling in WebView; it gets the page's own opaque base colour instead;
+     *  - player error watchdog: when the player shows an error ("Something went wrong") the app is told once
+     *    per video, and reloads the page once.
+     */
+    val YOUTUBE_SUPPORT = """
+        (function(){try{
+          if(window.__nymYTS||window!==window.top)return;window.__nymYTS=1;
+          var CSS='ytm-mobile-topbar-renderer,.mobile-topbar-header,#header-bar,header.mobile-topbar-header,ytm-pivot-bar-renderer,'+
+            '#masthead-container,ytd-masthead,#masthead #background,#frosted-glass,tp-yt-app-header #background{'+
+            'background-color:var(--yt-spec-base-background,#0f0f0f)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;opacity:1!important}'+
+            '#frosted-glass{display:none!important}';
+          function style(){if(document.getElementById('__nym_yts'))return;var s=document.createElement('style');s.id='__nym_yts';s.textContent=CSS;(document.head||document.documentElement).appendChild(s);}
+          style();document.addEventListener('DOMContentLoaded',style);
+          var sent='';
+          function check(){try{
+            if(document.visibilityState==='hidden')return;
+            if(!/\/(watch|shorts|embed|live)/.test(location.pathname))return;
+            var e=document.querySelector('.ytp-error,ytm-player-error-message-renderer,.player-error-message,.ytp-error-content');
+            if(!e||!e.getClientRects().length)return;
+            var key=location.pathname+location.search;if(sent===key)return;sent=key;
+            var t=(e.innerText||e.textContent||'').trim().slice(0,200);
+            if(window.NymBridge&&NymBridge.onPlayerError)NymBridge.onPlayerError(t);
+          }catch(x){}}
+          setInterval(check,1500);
         }catch(e){}})();
     """.trimIndent()
 

@@ -28,8 +28,9 @@ _Screenshots coming soon._
 
 - Every tab is an Android System WebView, so pages render with the Chromium engine that Google updates on your phone.
 - Background tabs are paused unless they play media, only the visible tab pre-renders, and JavaScript timers pause while the app is in the background.
-- NymBrows sends a Chrome-identical user agent (no `; wv` marker) with matching client hints and, where the WebView supports it, no `X-Requested-With` header, so sites such as Google sign-in treat it like Chrome.
-- Sign-in pages of Google, Microsoft, Apple, X and Facebook are left untouched: no scripts are injected, nothing is blocked, third-party cookies are allowed there and OAuth pop-ups work.
+- NymBrows sends the engine's real Android WebView user agent with its own, matching Client Hints (`Sec-CH-UA`, `navigator.userAgentData`), so the UA string, brands and version always agree. Only Google's sign-in pages get a Chrome-like UA (with matching Chrome client hints, same real version), because Google refuses embedded-browser sign-in; "Desktop site" uses a desktop UA. Where the WebView supports it, no `X-Requested-With` header is sent.
+- **Trusted sites** are left untouched: no scripts are injected, nothing is blocked, JavaScript, DOM storage and third-party cookies stay on and OAuth pop-ups work. They are GitHub (including `githubassets.com`), the sign-in pages of Google, Microsoft, Apple, X, Facebook and Instagram, and captcha / bot-check providers (hCaptcha, reCAPTCHA, Arkose Labs / octocaptcha, Cloudflare challenges). Requests to those hosts are never blocked on any page.
+- WebView remote debugging is off in release builds.
 
 ### Filter lists (NymShield)
 
@@ -42,7 +43,8 @@ _Screenshots coming soon._
 ### Scriptlets
 
 - Small scripts are injected at document start (before the page's own scripts run) when "Aggressive blocking" is on:
-- **YouTube ads:** removes ad entries from YouTube's player and page data, skips or fast-forwards any ad that still plays and hides ad slots, also after in-app navigation.
+- **YouTube ads:** removes ad entries from YouTube's player and page data as it is parsed and hides ad slots; an ad that still plays is muted and sped up until its Skip button can be pressed. It does not rewrite network responses or seek inside the player.
+- **YouTube support** (independent of the blocker): YouTube's translucent header and bottom bar are drawn solid, and if the player shows an error the page reloads once.
 - **Pop-up guard:** `window.open` is allowed only right after a tap on a real link or button, and only for the same site or the tapped link; blocked calls get a dummy window so pages do not fall back to redirects. Push-notification prompts are answered "denied" and invisible full-screen click-catching overlays are removed.
 - Other page scripts handle the privacy signals, the fingerprint shield, media detection, the page colour for the status bar, the translator and the element picker.
 
@@ -59,6 +61,7 @@ _Screenshots coming soon._
 ### Download pipeline
 
 - A page script finds video and audio elements and links to media files. NymBrows then checks each one's size and type without downloading it and shows them in a quality sheet (MP4 / WebM files and HLS variants, with size estimates).
+- **Only the video that is playing:** once a video plays, the sheet and the player use that video only (the playing, visible `<video>`), not every stream the page loaded. For Instagram and Facebook, which stream video and audio as separate files, the page script learns which two files feed the playing video; the player plays them together and the download muxes them into one MP4.
 - **Direct files** download with HTTP range requests, so they can pause, resume and retry.
 - **HLS streams:** NymBrows parses the master and media playlists (qualities, segments, AES-128 keys, fMP4 init sections), downloads segments in parallel (4 by default), decrypts AES-128, then merges the segments and remuxes them, with a separate audio track if there is one, into a single regular MP4.
 - Media downloads run in a foreground service with a progress notification, so they continue in the background. Other files go to the Downloads folder through Android's DownloadManager.
@@ -66,10 +69,10 @@ _Screenshots coming soon._
 
 ### Player
 
-- The built-in player uses Media3 ExoPlayer with a Compose interface: tap for controls, double-tap left/right to skip 10 s, drag sideways to seek, drag up/down on the left for brightness and on the right for volume, pinch to zoom (snaps to Fit / Fill).
-- It remembers where you stopped, plays a playlist queue and offers quality, audio-track and subtitle choices when the stream has them.
+- The built-in player uses Media3 ExoPlayer on a SurfaceView with a Compose interface, hardware decoders first, buffers tuned for a fast start without stalls, live keyframe scrubbing, audio focus handling and the screen kept on while playing. Rotation never recreates the player. Tap for controls, double-tap left/right to skip 10 s, drag sideways to seek, drag up/down on the left for brightness and on the right for volume, pinch to zoom (snaps to Fit / Fill).
+- It remembers where you stopped, plays a playlist queue and offers quality, audio-track and subtitle choices when the stream has them. The ⋮ menu holds Download, playback speed and background play, in portrait and landscape.
 - **Background play:** a MediaSession keeps playing with the screen off, with notification and lock-screen controls.
-- **Picture-in-picture** (Android 8.0+) floats a video, and "Auto picture-in-picture" floats a fullscreen video when you leave the app. While a page video plays, a glass pill offers Save to Playlist, Download, Float and Fullscreen.
+- **Picture-in-picture** (Android 8.0+) floats a video, and "Auto picture-in-picture" floats a fullscreen video when you leave the app. While a page video plays, a glass pill offers Save to Playlist, Download, Float and Fullscreen. It sits above the site's own bottom bar; long-press it to drag it anywhere (the spot is remembered).
 
 ### Translator fallback chain
 
@@ -130,6 +133,7 @@ _Screenshots coming soon._
 
 - Liquid-glass interface: Clear, Light frost and Frosted styles, glass intensity and corner radius
 - Light, dark, system and AMOLED black themes, Material You colours or your own accent colour
+- **Customization** (Settings): pure black websites (prefers a site's own dark mode, per-site exceptions), pure black browser UI, hide the N logo on the home page, show / hide and reset the floating video pill
 - Toolbar at the top or bottom, hide toolbar on scroll, hide status bar
 - Hide bars with a movable glass edge handle
 - Status-bar strip in the page's own colour
@@ -162,7 +166,7 @@ _Screenshots coming soon._
 ## Install
 
 1. Open the [latest release](https://github.com/ThePrime30/NymBrows/releases/latest) on GitHub.
-2. Under **Assets**, download `NymBrows-v1.5.1.apk`.
+2. Under **Assets**, download `NymBrows-v1.5.2.apk`.
 3. Open the file on your phone. If Android asks, allow your browser or file manager to install apps.
 4. Open NymBrows. Later versions arrive through the built-in update checker.
 

@@ -21,6 +21,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.unit.coerceAtMost
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -171,13 +178,18 @@ fun GlassSheet(
         ) {
             val r = LocalGlass.current.radius
             val shape = RoundedCornerShape((r + 8).dp)
+            // Landscape-safe: never wider than 640 dp (centred), never taller than the space below the status bar,
+            // and clear of a side notch / navigation bar.
+            val maxH = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.92f).dp.coerceAtMost(640.dp)
             Column(
                 Modifier
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
                     .padding(horizontal = 10.dp)
                     .navigationBarsPadding()
                     .padding(bottom = 10.dp)
+                    .widthIn(max = 640.dp)
                     .fillMaxWidth()
-                    .heightIn(max = 640.dp)
+                    .heightIn(max = maxH)
                     .glass(hazeState, shape, 1.2f)
                     .clickable(remember { MutableInteractionSource() }, null) {}
                     .padding(top = 10.dp, bottom = 12.dp)

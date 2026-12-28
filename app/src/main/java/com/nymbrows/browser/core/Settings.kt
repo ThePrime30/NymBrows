@@ -149,6 +149,31 @@ class Settings(context: Context) {
     var javaScript: Boolean get() = _js.get(); set(v) = _js.set(v)
     private val _textZoom = Pref("text_zoom", 100)
     var textZoom: Int get() = _textZoom.get(); set(v) = _textZoom.set(v)
+    // ---- v1.5.2 Customization (defaults keep the previous behaviour)
+    private val _pureBlackWeb = Pref("pure_black_web", false)
+    /** Pure black (#000) websites: dark pages get a true black background, light pages are darkened to black. */
+    var pureBlackWeb: Boolean get() = _pureBlackWeb.get(); set(v) = _pureBlackWeb.set(v)
+    private val _pureBlackSiteDark = Pref("pure_black_site_dark", true)
+    /** Ask sites for their own dark mode first (prefers-color-scheme: dark) before darkening them. */
+    var pureBlackPreferSiteDark: Boolean get() = _pureBlackSiteDark.get(); set(v) = _pureBlackSiteDark.set(v)
+    private val _pureBlackEx = Pref("pure_black_exceptions", "")
+    /** Sites (host suffixes) that keep their normal colours. */
+    var pureBlackExceptions: Set<String>
+        get() = _pureBlackEx.get().split('\n').map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        set(v) = _pureBlackEx.set(v.joinToString("\n"))
+    private val _pureBlackUi = Pref("pure_black_ui", false)
+    /** Pure black browser UI: dark theme with #000 surfaces, whatever the theme setting. */
+    var pureBlackUi: Boolean get() = _pureBlackUi.get(); set(v) = _pureBlackUi.set(v)
+    private val _homeMark = Pref("home_mark", true)
+    /** Show the "N" logo mark on the home page (the NymBrows wordmark has its own switch). */
+    var showHomeMark: Boolean get() = _homeMark.get(); set(v) = _homeMark.set(v)
+    private val _pillX = Pref("video_pill_x", -1f)
+    private val _pillY = Pref("video_pill_y", -1f)
+    /** Floating video pill position as fractions of the free area (-1 = default spot). */
+    var videoPillX: Float get() = _pillX.get(); set(v) = _pillX.set(v)
+    var videoPillY: Float get() = _pillY.get(); set(v) = _pillY.set(v)
+    fun resetVideoPill() { videoPillX = -1f; videoPillY = -1f }
+
     private val _nightWeb = Pref("night_web", false)
     var webNightMode: Boolean get() = _nightWeb.get(); set(v) = _nightWeb.set(v)
     private val _desktop = Pref("desktop_default", false)

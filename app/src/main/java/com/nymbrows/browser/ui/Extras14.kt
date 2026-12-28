@@ -29,6 +29,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -69,31 +73,84 @@ fun luminance(c: Int): Float {
 // ------------------------------------------------------------------ video toolbar (Quetta-style)
 
 /**
- * Compact dark glass pill at the bottom-right, just above the bottom controls, shown while a page
- * video plays: [Save to Playlist] [Download] [Float (PiP)] [Fullscreen in NymBrows player].
- * Long-press hides it for this page. On YouTube only Float / Fullscreen are offered.
+ * Compact dark glass pill shown while a page video plays: [Save to Playlist] [Download] [Float (PiP)]
+ * [Fullscreen in NymBrows player] [Hide]. By default it sits at the right, high enough to clear a site's
+ * own bottom navigation (Instagram, Facebook, YouTube). Long-press and drag moves it anywhere; the spot is
+ * remembered (as fractions of the screen, so it also fits after rotation) and can be reset in Settings.
+ * On YouTube only Float / Fullscreen are offered.
  */
 @Composable
 fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
     val tab = c.current ?: return
     val v = tab.playingVideo
-    val visible = v != null && !tab.showHome && c.settings.videoToolbar && tab.videoBarDismissedFor != tab.url && c.customView == null
+    val s = c.settings
+    val visible = v != null && !tab.showHome && s.videoToolbar && tab.videoBarDismissedFor != tab.url && c.customView == null
     val yt = c.isYouTubeTab(tab)
     val barH = PieceSize + 20.dp
-    Box(Modifier.fillMaxSize()) {
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+        val maxW = constraints.maxWidth.toFloat(); val maxH = constraints.maxHeight.toFloat()
+        var pill by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+        var drag by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val margin = with(density) { 16.dp.toPx() }
+        // Default spot clears a typical 56 dp site bottom bar plus our own controls when they are shown.
+        val lift = with(density) { 72.dp.toPx() }
+        val barPx = with(density) { barH.toPx() }
+        fun freeW() = (maxW - pill.width).coerceAtLeast(0f)
+        fun freeH() = (maxH - pill.height).coerceAtLeast(0f)
+        fun pos(): androidx.compose.ui.geometry.Offset {
+            drag?.let { return it }
+            return if (s.videoPillX >= 0f && s.videoPillY >= 0f) androidx.compose.ui.geometry.Offset(s.videoPillX * freeW(), s.videoPillY * freeH())
+            else androidx.compose.ui.geometry.Offset(freeW() - margin, freeH() - lift - shown.value * barPx)
+        }
         AnimatedVisibility(
             visible,
-            modifier = Modifier.align(Alignment.BottomEnd)
-                .offset { IntOffset(0, -(shown.value * barH.toPx()).roundToInt()) }
-                .navigationBarsPadding().padding(end = 16.dp, bottom = 8.dp),
+            modifier = Modifier
+                .offset {
+                    val p = pos()
+                    IntOffset(p.x.coerceIn(0f, freeW()).roundToInt(), p.y.coerceIn(0f, freeH()).roundToInt())
+                }
+                .onSizeChanged { pill = it },
             enter = fadeIn() + scaleIn(initialScale = 0.85f), exit = fadeOut() + scaleOut(targetScale = 0.85f),
         ) {
             val shape = RoundedCornerShape(50)
             Row(
                 Modifier.height(48.dp)
-                    .shadow(10.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = 0.25f), spotColor = Color.Black.copy(alpha = 0.3f))
+                    .shadow(if (drag != null) 18.dp else 10.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = 0.25f), spotColor = Color.Black.copy(alpha = 0.3f))
                     .smokeGlass(haze, shape)
-                    .combinedClickable(onClick = {}, onLongClick = { tab.videoBarDismissedFor = tab.url; c.show("Video toolbar hidden on this page") })
+                    .pointerInput(maxW, maxH) {
+                        // Long-press then drag (seen before the buttons, so a drag never triggers one).
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            val slop = viewConfiguration.touchSlop
+                            val released = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                var done = false
+                                while (!done) {
+                                    val ev = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                                    val ch = ev.changes.firstOrNull { it.id == down.id }
+                                    if (ch == null || !ch.pressed || (ch.position - down.position).getDistance() > slop) done = true
+                                }
+                                true
+                            }
+                            if (released != null) return@awaitEachGesture
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                            drag = pos()
+                            while (true) {
+                                val ev = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!ch.pressed) { ch.consume(); break }
+                                val d = ch.position - ch.previousPosition
+                                drag = (drag ?: pos()).let { o -> androidx.compose.ui.geometry.Offset((o.x + d.x).coerceIn(0f, freeW()), (o.y + d.y).coerceIn(0f, freeH())) }
+                                ch.consume()
+                            }
+                            drag?.let { o ->
+                                s.videoPillX = if (freeW() > 0f) (o.x / freeW()).coerceIn(0f, 1f) else 1f
+                                s.videoPillY = if (freeH() > 0f) (o.y / freeH()).coerceIn(0f, 1f) else 1f
+                            }
+                            drag = null
+                        }
+                    }
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -103,6 +160,9 @@ fun VideoToolbar(c: BrowserController, haze: HazeState, shown: State<Float>) {
                 }
                 if (pipAvailable) VtIcon(Icons.Rounded.PictureInPictureAlt, "Floating video") { c.videoToPlayer(pip = true) }
                 VtIcon(Icons.Rounded.Fullscreen, "Open in NymBrows player") { c.videoToPlayer(pip = false) }
+                Box(Modifier.size(30.dp).clip(CircleShape).clickable {
+                    tab.videoBarDismissedFor = tab.url; c.show("Video pill hidden on this page")
+                }, contentAlignment = Alignment.Center) { ShadowIcon(Icons.Rounded.Close, "Hide on this page", Modifier.size(16.dp)) }
             }
         }
     }
@@ -121,8 +181,14 @@ private data class QualityRow(val label: String, val detail: String, val url: St
 
 private fun rowsFor(c: BrowserController, tab: BrowserTab): List<QualityRow> {
     val items = LinkedHashMap<String, MediaItem>()
-    c.videoCandidates(tab).forEach { items[it.url] = it }
-    tab.media.forEach { if (!items.containsKey(it.url)) items[it.url] = it }
+    var pairedAudio: String? = null
+    val active = if (c.hasActiveVideo(tab)) c.activeStream(tab) else null
+    if (c.hasActiveVideo(tab)) {
+        // A video played on this page: list only that video (and its paired audio), never every sniffed stream.
+        active?.let { items[it.url] = MediaItem(it.url, it.kind, it.title); pairedAudio = it.audioUrl }
+    } else {
+        tab.media.forEach { if (!items.containsKey(it.url)) items[it.url] = it }
+    }
     val rows = ArrayList<QualityRow>()
     for (m in items.values) {
         if (m.kind == "hls") {
@@ -145,8 +211,10 @@ private fun rowsFor(c: BrowserController, tab: BrowserTab): List<QualityRow> {
                 ).joinToString(" · "), v.url, true, v.audioUrl, "video", playUrl = m.url))
             }
         } else {
-            rows.add(QualityRow(m.quality.ifBlank { MediaProbe.qualityFromUrl(m.url) }.ifBlank { if (m.kind == "audio") "Audio" else "Video" },
-                mediaDetails(tab, m), m.url, false, null, m.kind))
+            val audio = if (m.kind == "video") pairedAudio else null
+            val q = m.quality.ifBlank { MediaProbe.qualityFromUrl(m.url) }.ifBlank { tab.lastVideo?.height?.takeIf { it > 0 }?.let { "${it}p" } ?: "" }
+            rows.add(QualityRow(q.ifBlank { if (m.kind == "audio") "Audio" else "Video" },
+                mediaDetails(tab, m) + if (audio != null) " · video + audio" else "", m.url, false, audio, m.kind))
         }
     }
     return rows
@@ -200,12 +268,12 @@ fun QualitySheet(c: BrowserController, toPlaylist: Boolean, onClose: () -> Unit)
         Spacer(Modifier.height(8.dp))
         if (rows.isEmpty()) {
             Text(
-                "No downloadable source found yet. Let the video play for a moment and open this again. " +
+                "No downloadable source found for the video that is playing. Let it play for a moment and open this again. " +
                     "Videos protected with DRM and YouTube can't be downloaded; Float and Fullscreen still work.",
                 color = cs.onSurfaceVariant, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp),
             )
         } else {
-            LazyColumn(Modifier.heightIn(max = 440.dp)) {
+            LazyColumn(Modifier.weight(1f, fill = false)) {
                 items(rows) { r ->
                     Row(
                         Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(16.dp))
@@ -221,7 +289,7 @@ fun QualitySheet(c: BrowserController, toPlaylist: Boolean, onClose: () -> Unit)
                             Text(r.detail, fontSize = 12.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(UrlUtil.host(r.url) ?: "", fontSize = 11.sp, color = cs.onSurfaceVariant.copy(alpha = 0.7f), maxLines = 1)
                         }
-                        IconButton(onClick = { onClose(); c.openPlayer(r.playUrl, tab.title, tab = tab) }) { Icon(Icons.Rounded.PlayCircle, "Play in NymBrows player") }
+                        IconButton(onClick = { onClose(); c.openPlayer(r.playUrl, tab.title, tab = tab, audioUrl = r.audioUrl.takeIf { !r.hls }) }) { Icon(Icons.Rounded.PlayCircle, "Play in NymBrows player") }
                         if (toPlaylist) {
                             IconButton(onClick = { c.enqueueMedia(tab, r.url, r.hls, r.label, r.audioUrl, false); onClose() }) { Icon(Icons.Rounded.Download, "Download") }
                             FilledIconButton(onClick = { c.enqueueMedia(tab, r.url, r.hls, r.label, r.audioUrl, true, folder); onClose() }) { Icon(Icons.Rounded.LibraryAdd, "Save to Playlist") }

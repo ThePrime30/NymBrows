@@ -22,7 +22,11 @@ data class MediaItem(val url: String, val kind: String, val title: String, val q
 data class BarDownload(val dmId: Long, val name: String, val done: Long, val total: Long, val status: Int, val kind: String)
 
 /** A <video> playing on the page (reported by the page's video watcher). */
-data class VideoInfo(val src: String, val time: Double, val duration: Double, val width: Int, val height: Int, val title: String, val page: String)
+data class VideoInfo(
+    val src: String, val time: Double, val duration: Double, val width: Int, val height: Int, val title: String, val page: String,
+    /** For MSE players (blob: src): the video-only and audio-only files feeding this element, when known. */
+    val videoUrl: String = "", val audioUrl: String = "",
+)
 
 /** A request the shield blocked on this page. */
 data class BlockEntry(val url: String, val tracker: Boolean, val time: Long = System.currentTimeMillis())
@@ -182,6 +186,12 @@ class BrowserTab(val id: Long, val incognito: Boolean, var parentId: Long? = nul
     /** The page has its own fixed bottom bar: the floating controls hide while scrolling down instead of a spacer. */
     var fixedBottom by mutableStateOf(false)
     var playingVideo by mutableStateOf<VideoInfo?>(null)
+    /** The video that played last on this page (kept after it pauses, so the sheet / player still target it). */
+    var lastVideo by mutableStateOf<VideoInfo?>(null)
+    /** YouTube watch URL already reloaded once after a player error. */
+    var ytReloadedFor: String? = null
+    /** YouTube embed error persisted: this tab uses the desktop UA on YouTube. */
+    var ytDesktopFallback = false
     /** A video played on this page (its media then belongs to the video toolbar, not the download pill). */
     var sawVideo by mutableStateOf(false)
     var videoBarDismissedFor by mutableStateOf<String?>(null)
@@ -209,7 +219,7 @@ class BrowserTab(val id: Long, val incognito: Boolean, var parentId: Long? = nul
     }
 
     fun resetPageState() {
-        blockLog.clear(); playingVideo = null; sawVideo = false; videoBarDismissedFor = null; fixedBottom = false
+        blockLog.clear(); playingVideo = null; lastVideo = null; sawVideo = false; videoBarDismissedFor = null; fixedBottom = false
         trPhase = TrPhase.NONE; trDone = 0; trTotal = 0; trShowingOriginal = false; trError = null; trBarHidden = false
         pageLang = null; trOfferDismissed = false
     }

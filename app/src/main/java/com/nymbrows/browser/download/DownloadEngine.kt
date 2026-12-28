@@ -256,6 +256,41 @@ object DownloadEngine {
                 }
             }
         }
+        // Split streams (Instagram / Facebook DASH): fetch the audio-only file and mux both into one MP4.
+        val audioUrl = t.audioUrl?.takeIf { it.startsWith("http") && it != t.url }
+        if (audioUrl != null) {
+            val aPart = File(dir, "audio.part")
+            update(t.id) { it.copy(error = "Downloading audio…") }
+            var aHave = if (aPart.exists()) aPart.length() else 0L
+            val arb = req(t, audioUrl)
+            if (aHave > 0) arb.header("Range", "bytes=$aHave-")
+            val audioOk = runCatching {
+                client.newCall(arb.build()).execute().use { r ->
+                    if (r.code == 416 && aHave > 0) return@use
+                    if (!r.isSuccessful) throw Exception("Audio HTTP ${r.code}")
+                    val append = r.code == 206 && aHave > 0
+                    if (!append) aHave = 0
+                    FileOutputStream(aPart, append).use { out -> r.body!!.byteStream().copyTo(out, 128 * 1024) }
+                }
+                true
+            }.getOrElse { e -> if (e is kotlinx.coroutines.CancellationException) throw e; false }
+            coroutineContext.ensureActive()
+            if (audioOk && aPart.length() > 0) {
+                update(t.id) { it.copy(error = "Merging…") }
+                val vIn = File(dir, "video.mp4"); part.renameTo(vIn)
+                val aIn = File(dir, "audio.mp4"); aPart.renameTo(aIn)
+                val mp4 = File(dir, "merged.mp4")
+                val cur = get(t.id) ?: t
+                val base = cur.fileName.substringBeforeLast('.')
+                if (Remux.toMp4(listOf(vIn, aIn), mp4)) {
+                    finish(cur.copy(mime = "video/mp4"), mp4, "$base.mp4")
+                } else {
+                    // Could not mux (unsupported codec): keep the video file rather than nothing.
+                    mp4.delete(); finish(cur, vIn, cur.fileName)
+                }
+                return
+            }
+        }
         val cur = get(t.id) ?: t
         finish(cur, part, cur.fileName)
     }

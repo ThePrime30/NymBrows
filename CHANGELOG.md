@@ -2,6 +2,42 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
+## [1.5.2] - 2026-12-28 (versionCode 8)
+### Fixed
+- YouTube "Something went wrong. Refresh or try again later": NymBrows sent a Chrome user agent that did not match
+  the WebView engine behind it, and YouTube cut such players off. Pages now get the engine's real WebView user agent
+  with its own matching Client Hints (`Sec-CH-UA`, `navigator.userAgentData`). Google sign-in keeps a Chrome-like UA
+  (consistent brands and the same real version); YouTube embed errors 101 / 150 / 152 / 153 fall back to the
+  desktop UA once. If the YouTube player still shows an error, the page reloads once.
+- Gentler YouTube ad scriptlet: no more rewriting of YouTube's network responses, no seeking inside the player, no
+  page-wide MutationObserver; playback-tracking requests are no longer blocked.
+- GitHub sign-in "Access is temporarily restricted - We detected unusual activity": besides the consistent user
+  agent, a new trusted-sites list (GitHub and `githubassets.com`, Google / Microsoft / Apple / X / Facebook /
+  Instagram sign-in, hCaptcha, reCAPTCHA, Arkose Labs / octocaptcha, Cloudflare challenges) gets no blocking and no
+  injected scripts at all (no fingerprint or navigator overrides), with JavaScript, DOM storage and third-party
+  cookies on. Requests to these hosts are never blocked on other pages either. WebView debugging stays off in release.
+- YouTube's header no longer turns blank or see-through while scrolling: its translucent top and bottom bars are
+  drawn solid, and the status-bar colour only follows solid page colours. The page never moves or resizes while
+  scrolling; the bars float over it.
+- Instagram / Facebook videos play with sound in the NymBrows player: the separate video-only and audio-only
+  streams are paired and played together (Media3 MergingMediaSource), and downloads mux both into one MP4.
+- The download sheet and the player show only the video that is playing (the visible, playing `<video>`) and its
+  audio, instead of every stream the page loaded.
+- Landscape: the player and the download sheet lay out correctly in both orientations.
+### Added
+- Settings › Customization: Pure black websites (off by default; uses a site's own dark mode first, per-site
+  exceptions, plus ⋯ › Pure black on this site), Pure black browser UI, Hide N logo on home page, Floating video
+  pill on / off and Reset video pill position.
+- Floating video pill: sits higher by default so it clears a site's bottom navigation (Instagram), long-press and
+  drag to move it, position remembered; a small × hides it on the current page.
+- Player ⋮ menu with Download (video + audio), playback speed, background play, and audio / subtitle tracks in portrait.
+### Changed
+- Smoother player: SurfaceView-based PlayerView, hardware decoders first with decoder fallback, tuned buffers for a
+  fast start without stalls, live keyframe scrubbing with an exact final seek, audio focus handling, screen kept on
+  while playing, rotation without recreating the player.
+- Smoother YouTube / Instagram / Facebook: the visible tab's renderer gets top priority, the generic cosmetic-filter
+  DOM scanner is skipped on these single-page apps, and the media watcher uses no observers or timers.
+
 ## [1.5.1] - 2026-12-28 (versionCode 7)
 ### Added
 - Update checker: once a day on launch (only when online), NymBrows asks GitHub for the latest release and offers

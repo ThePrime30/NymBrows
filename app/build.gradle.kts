@@ -31,8 +31,8 @@ android {
         applicationId = "com.nymbrows.browser"
         minSdk = 23
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.5.1"
+        versionCode = 8
+        versionName = "1.5.2"
         vectorDrawables { useSupportLibrary = true }
         resourceConfigurations += listOf("en")
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
@@ -95,9 +95,11 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     implementation("dev.chrisbanes.haze:haze:1.1.1")
-    // Built-in video player (no media3-ui: the UI is our own Compose code)
+    // Built-in video player
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    // v1.5.2: SurfaceView-based PlayerView (no media3 controller UI is used; the controls are our own Compose code)
+    implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     // v1.4: background playback, offline translation, secure DNS, data vault
     implementation("androidx.media3:media3-session:1.5.1")

@@ -80,6 +80,11 @@ fun MainMenu(c: BrowserController, app: NymApp, onClose: () -> Unit, onNavigate:
         add(MenuItem(Icons.Rounded.DesktopWindows, "Desktop site", enabled = onPage, active = tab?.desktopMode == true) { act { c.toggleDesktop() }() })
         add(MenuItem(Icons.AutoMirrored.Rounded.ChromeReaderMode, "Reader", enabled = onPage) { act { c.openReader() }() })
         add(MenuItem(Icons.Rounded.DarkMode, "Night pages", active = app.settings.webNightMode) { c.toggleNight() })
+        if (app.settings.pureBlackWeb) {
+            val h = tab?.pageHost?.lowercase()?.removePrefix("www.")
+            val on = h != null && app.settings.pureBlackExceptions.none { h == it || h.endsWith(".$it") }
+            add(MenuItem(Icons.Rounded.Contrast, "Pure black on this site", enabled = onPage, active = on) { act { c.togglePureBlackSite() }() })
+        }
         val tr = tab?.trPhase ?: com.nymbrows.browser.browser.TrPhase.NONE
         val trLabel = when {
             tr == com.nymbrows.browser.browser.TrPhase.NONE -> "Translate to " + com.nymbrows.browser.core.Langs.name(app.settings.translateTarget)

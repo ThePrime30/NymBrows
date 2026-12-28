@@ -62,7 +62,8 @@ fun MediaBar(c: BrowserController, haze: HazeState, top: Boolean, shown: State<F
     val tab = c.current ?: return
     val dl = c.barDownload
     val hasMedia = !tab.showHome && tab.media.isNotEmpty() && tab.mediaBarClosedFor != tab.url && c.settings.mediaDetection &&
-        (!tab.sawVideo || tab.media.any { it.kind == "audio" })
+        // Once a video played, its own pill handles it; split audio tracks of Instagram / Facebook videos are not "audio files".
+        (!tab.sawVideo || tab.media.any { it.kind == "audio" && !it.url.contains("fbcdn.net") && !it.url.contains("cdninstagram.com") })
     if (dl == null && !hasMedia) return
     val cs = MaterialTheme.colorScheme
     val clear = LocalGlass.current.style == GlassStyle.CLEAR
