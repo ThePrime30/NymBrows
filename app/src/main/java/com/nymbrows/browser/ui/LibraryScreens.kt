@@ -67,10 +67,10 @@ internal fun LibraryScaffold(
 @Composable
 internal fun EmptyState(icon: ImageVector, text: String) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(icon, null, Modifier.size(52.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
             Spacer(Modifier.height(10.dp))
-            Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
