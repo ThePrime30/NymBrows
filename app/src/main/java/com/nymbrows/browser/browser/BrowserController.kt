@@ -84,6 +84,7 @@ import com.nymbrows.browser.core.MediaReps
 import com.nymbrows.browser.core.OfferBuilder
 import com.nymbrows.browser.core.ResolvedStream
 import com.nymbrows.browser.core.Scripts153
+import com.nymbrows.browser.core.CrashLog
 import com.nymbrows.browser.core.StreamResolver
 import com.nymbrows.browser.core.VideoCandidate
 import com.nymbrows.browser.core.VideoPick
@@ -298,7 +299,7 @@ class BrowserController(val activity: MainActivity) {
         settings.savedSession = JSONObject().put("tabs", arr).put("current", cur).toString()
     }
 
-    fun restoreSession(): Boolean {
+    fun restoreSession(select: Boolean = true): Boolean {
         if (!settings.restoreTabs) return false
         val raw = settings.savedSession
         if (raw.isBlank()) return false
@@ -318,7 +319,7 @@ class BrowserController(val activity: MainActivity) {
                 }
                 tabs.add(tab); created.add(tab)
             }
-            select(created[o.optInt("current", 0).coerceIn(0, created.lastIndex)].id)
+            if (select) select(created[o.optInt("current", 0).coerceIn(0, created.lastIndex)].id)
             true
         }.getOrDefault(false)
     }
@@ -362,7 +363,15 @@ class BrowserController(val activity: MainActivity) {
         t.webView?.takeIf { it.canGoForward() }?.goForward()
     }
 
-    fun reload() { current?.webView?.reload() }
+    fun reload() {
+        val t = current ?: return
+        val wv = t.webView
+        if (wv != null) { wv.reload(); return }
+        // v1.5.5: a tab whose page crashed (WebView released) reloads its page from scratch.
+        val u = t.pendingUrl ?: t.url ?: return
+        if (t.showHome) return
+        t.pendingUrl = null; ensureWebView(t); load(t, u)
+    }
     fun stop() { current?.webView?.stopLoading() }
     fun goHome() { current?.let { it.showHome = true; it.homeViaBack = false; it.title = "New tab" } }
 
@@ -1199,7 +1208,8 @@ class BrowserController(val activity: MainActivity) {
 
     private inner class Client(private val tab: BrowserTab) : WebViewClient() {
 
-        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? { if (view == null || request == null) return null; return CrashLog.guard("shouldInterceptRequest", null) { shouldInterceptRequest0(view, request) } }
+        private fun shouldInterceptRequest0(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val url = request.url.toString()
             if (request.isForMainFrame || !url.startsWith("http")) return null
             // Trusted sites (sign-in, GitHub, captcha / bot-check providers): nothing is blocked on their pages,
@@ -1237,10 +1247,11 @@ class BrowserController(val activity: MainActivity) {
         }
 
         @Deprecated("API 23 only")
-        override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
-            if (android.os.Build.VERSION.SDK_INT < 24) shouldOverrideUrlLoading(view, LegacyRequest(url)) else false
+        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean =
+            if (view != null && url != null && android.os.Build.VERSION.SDK_INT < 24) CrashLog.guard("shouldOverrideUrlLoading(legacy)", false) { shouldOverrideUrlLoading0(view, LegacyRequest(url)) } else false
 
-        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean { if (view == null || request == null) return false; return CrashLog.guard("shouldOverrideUrlLoading", false) { shouldOverrideUrlLoading0(view, request) } }
+        private fun shouldOverrideUrlLoading0(view: WebView, request: WebResourceRequest): Boolean {
             val uri = request.url
             val scheme = uri.scheme?.lowercase() ?: return false
             if (scheme == "http" || scheme == "https") {
@@ -1294,7 +1305,8 @@ class BrowserController(val activity: MainActivity) {
             return true
         }
 
-        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) { if (view == null || url == null) return; CrashLog.guard("onPageStarted") { onPageStarted0(view, url, favicon) } }
+        private fun onPageStarted0(view: WebView, url: String, favicon: Bitmap?) {
             if (ExternalLinks.isExternalScheme(url)) {
                 view.stopLoading()
                 ExternalLinks.open(activity, url, { view.loadUrl(it, extraHeaders()) }) { if (tab.openedByApp) main.post { handedOffToApp(tab) } }
@@ -1331,13 +1343,15 @@ class BrowserController(val activity: MainActivity) {
 
         private fun upgradeMatches(url: String) = tab.upgradedFrom?.let { url == it.replaceFirst("http://", "https://") } ?: false
 
-        override fun onPageCommitVisible(view: WebView, url: String) {
+        override fun onPageCommitVisible(view: WebView?, url: String?) { if (view == null || url == null) return; CrashLog.guard("onPageCommitVisible") { onPageCommitVisible0(view, url) } }
+        private fun onPageCommitVisible0(view: WebView, url: String) {
             injectPageScripts(view)
             injectLayoutScripts(view)
             if (settings.pureBlackWeb) applyPureBlack(view, tab)
         }
 
-        override fun onPageFinished(view: WebView, url: String) {
+        override fun onPageFinished(view: WebView?, url: String?) { if (view == null || url == null) return; CrashLog.guard("onPageFinished") { onPageFinished0(view, url) } }
+        private fun onPageFinished0(view: WebView, url: String) {
             tab.loading = false
             tab.progress = 100
             tab.canGoBack = view.canGoBack(); tab.canGoForward = view.canGoForward()
@@ -1354,7 +1368,8 @@ class BrowserController(val activity: MainActivity) {
             if (tab.id == currentId) saveSession()
         }
 
-        override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) { if (view == null || url == null) return; CrashLog.guard("doUpdateVisitedHistory") { doUpdateVisitedHistory0(view, url, isReload) } }
+        private fun doUpdateVisitedHistory0(view: WebView, url: String, isReload: Boolean) {
             if (tab.url != null && tab.url != url && !tab.loading) {
                 // Single-page-app navigation: re-check colours / bottom bar once the new view has rendered.
                 main.postDelayed({ if (tab.webView === view) { injectLayoutScripts(view); if (settings.pureBlackWeb) applyPureBlack(view, tab) } }, 900)
@@ -1369,7 +1384,8 @@ class BrowserController(val activity: MainActivity) {
             } else if (tab.googleBlocked) tab.googleBlocked = false
         }
 
-        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) { if (view == null || request == null || error == null) return; CrashLog.guard("onReceivedError") { onReceivedError0(view, request, error) } }
+        private fun onReceivedError0(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (!request.isForMainFrame) return
             val failed = request.url.toString()
             if (ExternalLinks.isExternalScheme(failed)) {
@@ -1387,18 +1403,27 @@ class BrowserController(val activity: MainActivity) {
             }
         }
 
-        override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+        override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean { if (view == null || detail == null) return true; return CrashLog.guard("onRenderProcessGone", true) { onRenderProcessGone0(view, detail) } }
+        private fun onRenderProcessGone0(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
             // Renderer crashed or was killed: rebuild this tab's WebView instead of crashing the app.
+            // v1.5.5: never in a loop: a page whose renderer dies again within 20 s is not reloaded again.
+            CrashLog.caught("Renderer gone (crashed=${if (android.os.Build.VERSION.SDK_INT >= 26) detail.didCrash() else "?"}) on ${UrlUtil.host(tab.url)}", RuntimeException("render process gone"))
             val url = tab.url
-            destroy(tab)
-            if (url != null && !tab.showHome) {
-                if (tab.id == currentId) { ensureWebView(tab); load(tab, url) } else tab.pendingUrl = url
+            val now = android.os.SystemClock.elapsedRealtime()
+            val again = now - tab.rendererGoneAt < 20_000
+            tab.rendererGoneAt = now
+            main.post {
+                runCatching { destroy(tab) }
+                if (url != null && !tab.showHome) {
+                    if (again) { tab.pendingUrl = url; show("This page keeps crashing. Tap reload to try again") }
+                    else if (tab.id == currentId) { ensureWebView(tab); load(tab, url); show("Page crashed and was reloaded") } else tab.pendingUrl = url
+                }
             }
-            show("Page crashed and was reloaded")
             return true
         }
 
-        override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, error: android.net.http.SslError) {
+        override fun onReceivedSslError(view: WebView?, handler: android.webkit.SslErrorHandler?, error: android.net.http.SslError?) { if (view == null || handler == null || error == null) return; CrashLog.guard("onReceivedSslError") { runCatching { onReceivedSslError0(view, handler, error) }.onFailure { e -> runCatching { handler.cancel() }; throw e } } }
+        private fun onReceivedSslError0(view: WebView, handler: android.webkit.SslErrorHandler, error: android.net.http.SslError) {
             val from = tab.upgradedFrom
             if (from != null && error.url == from.replaceFirst("http://", "https://")) {
                 Uri.parse(from).host?.let { failedHttpsHosts.add(it) }
@@ -1463,25 +1488,29 @@ class BrowserController(val activity: MainActivity) {
     }
 
     private inner class Chrome(private val tab: BrowserTab) : WebChromeClient() {
-        override fun onProgressChanged(view: WebView, newProgress: Int) {
+        override fun onProgressChanged(view: WebView?, newProgress: Int) { if (view == null) return; CrashLog.guard("onProgressChanged") { onProgressChanged0(view, newProgress) } }
+        private fun onProgressChanged0(view: WebView, newProgress: Int) {
             tab.progress = newProgress
             tab.loading = newProgress < 100
         }
 
-        override fun onReceivedTitle(view: WebView, title: String?) {
+        override fun onReceivedTitle(view: WebView?, title: String?) { if (view == null) return; CrashLog.guard("onReceivedTitle") { onReceivedTitle0(view, title) } }
+        private fun onReceivedTitle0(view: WebView, title: String?) {
             if (!title.isNullOrBlank()) {
                 tab.title = title
                 if (!tab.incognito) view.url?.let { app.history.updateTitle(it, title) }
             }
         }
 
-        override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
+        override fun onReceivedIcon(view: WebView?, icon: Bitmap?) { if (view == null) return; CrashLog.guard("onReceivedIcon") { onReceivedIcon0(view, icon) } }
+        private fun onReceivedIcon0(view: WebView, icon: Bitmap?) {
             tab.faviconBitmap = icon
             tab.favicon = icon?.asImageBitmap()
             if (icon != null && !tab.incognito) Favicons.storeCaptured(view.url ?: tab.url, icon)
         }
 
-        override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) { if (view == null || callback == null) return; CrashLog.guard("onShowCustomView") { onShowCustomView0(view, callback) } }
+        private fun onShowCustomView0(view: View, callback: CustomViewCallback) {
             if (customView != null) { callback.onCustomViewHidden(); return }
             customView = view
             customViewCallback = callback
@@ -1492,9 +1521,11 @@ class BrowserController(val activity: MainActivity) {
             if (pendingPip) { pendingPip = false; main.postDelayed({ activity.enterPip() }, 300) }
         }
 
-        override fun onHideCustomView() { exitFullscreen() }
+        override fun onHideCustomView() { CrashLog.guard("onHideCustomView") { onHideCustomView0() } }
+        private fun onHideCustomView0() { exitFullscreen() }
 
-        override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
+        override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean { if (view == null || resultMsg == null) return false; return CrashLog.guard("onCreateWindow", false) { onCreateWindow0(view, isDialog, isUserGesture, resultMsg) } }
+        private fun onCreateWindow0(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
             // Sign-in flows open pop-ups (OAuth windows): always allowed on sign-in sites.
             val authOpener = AuthHosts.allowsPopups(tab.pageHost) || AuthHosts.isSignIn(tab.pageUrl)
             if (!isUserGesture && !authOpener) { notifyPopupBlocked(); return false }
@@ -1520,26 +1551,31 @@ class BrowserController(val activity: MainActivity) {
             return true
         }
 
-        override fun onCloseWindow(window: WebView) {
+        override fun onCloseWindow(window: WebView?) { if (window == null) return; CrashLog.guard("onCloseWindow") { onCloseWindow0(window) } }
+        private fun onCloseWindow0(window: WebView) {
             tabs.firstOrNull { it.webView === window }?.let { closeTab(it.id) }
         }
 
-        override fun onShowFileChooser(webView: WebView, filePathCallback: ValueCallback<Array<Uri>>, fileChooserParams: FileChooserParams): Boolean {
+        override fun onShowFileChooser(webView: WebView?, filePathCallback: ValueCallback<Array<Uri>>?, fileChooserParams: FileChooserParams?): Boolean { if (webView == null || filePathCallback == null || fileChooserParams == null) return false; return CrashLog.guard("onShowFileChooser", false) { onShowFileChooser0(webView, filePathCallback, fileChooserParams) } }
+        private fun onShowFileChooser0(webView: WebView, filePathCallback: ValueCallback<Array<Uri>>, fileChooserParams: FileChooserParams): Boolean {
             fileCallback?.onReceiveValue(null)
             fileCallback = filePathCallback
             return activity.launchFileChooser(fileChooserParams)
         }
 
-        override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) {
+        override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) { if (origin == null || callback == null) return; CrashLog.guard("onGeolocationPermissionsShowPrompt") { onGeolocationPermissionsShowPrompt0(origin, callback) } }
+        private fun onGeolocationPermissionsShowPrompt0(origin: String, callback: GeolocationPermissions.Callback) {
             if (tab.incognito) { callback.invoke(origin, false, false); return }
             permissionPrompt = SitePermission.Geo(origin, callback)
         }
 
-        override fun onPermissionRequest(request: PermissionRequest) {
+        override fun onPermissionRequest(request: PermissionRequest?) { if (request == null) return; CrashLog.guard("onPermissionRequest") { onPermissionRequest0(request) } }
+        private fun onPermissionRequest0(request: PermissionRequest) {
             main.post { permissionPrompt = SitePermission.Media(request.origin.toString(), request) }
         }
 
-        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+        override fun onPermissionRequestCanceled(request: PermissionRequest?) { if (request == null) return; CrashLog.guard("onPermissionRequestCanceled") { onPermissionRequestCanceled0(request) } }
+        private fun onPermissionRequestCanceled0(request: PermissionRequest) {
             if ((permissionPrompt as? SitePermission.Media)?.request === request) permissionPrompt = null
         }
 
@@ -1663,11 +1699,16 @@ class BrowserController(val activity: MainActivity) {
 
 /** JavaScript → Kotlin bridge for the media scanner. */
 class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
-    private val main = Handler(Looper.getMainLooper())
+    private val handler = Handler(Looper.getMainLooper())
+    /** v1.5.5: every main-thread follow-up of a page call is guarded, so a bad value from a page can't end the app. */
+    private val main = object {
+        fun post(r: () -> Unit) = handler.post { CrashLog.guard("JsBridge main") { r() } }
+    }
 
     /** Page reports ids/classes it contains; answer with CSS for matching generic cosmetic filters. */
     @android.webkit.JavascriptInterface
-    fun cosmeticTokens(json: String) {
+    fun cosmeticTokens(json: String?) = CrashLog.guard("JsBridge.cosmeticTokens") { cosmeticTokens0(json ?: return@guard) }
+    private fun cosmeticTokens0(json: String) {
         if (!tab.shieldOn) return
         val tokens = runCatching { JSONArray(json).let { a -> (0 until a.length()).map { a.getString(it) } } }.getOrNull() ?: return
         val css = AdBlocker.cssForTokens(tokens, tab.pageHost)
@@ -1675,10 +1716,12 @@ class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
     }
 
     @android.webkit.JavascriptInterface
-    fun onPopupBlocked(url: String) { main.post { c.notifyPopupBlocked() } }
+    fun onPopupBlocked(url: String?) = CrashLog.guard("JsBridge.onPopupBlocked") { onPopupBlocked0(url ?: return@guard) }
+    private fun onPopupBlocked0(url: String) { main.post { c.notifyPopupBlocked() } }
 
     @android.webkit.JavascriptInterface
-    fun onMedia(json: String) {
+    fun onMedia(json: String?) = CrashLog.guard("JsBridge.onMedia") { onMedia0(json ?: return@guard) }
+    private fun onMedia0(json: String) {
         runCatching {
             val arr = JSONArray(json)
             val items = (0 until arr.length()).map { arr.getJSONObject(it) }
@@ -1690,16 +1733,19 @@ class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
     private fun color(hex: String): Int? = runCatching { android.graphics.Color.parseColor(hex) }.getOrNull()
 
     @android.webkit.JavascriptInterface
-    fun onPageColors(top: String, bottom: String) {
+    fun onPageColors(top: String?, bottom: String?) = CrashLog.guard("JsBridge.onPageColors") { onPageColors0(top ?: return@guard, bottom ?: return@guard) }
+    private fun onPageColors0(top: String, bottom: String) {
         val t = color(top); val b = color(bottom)
         main.post { if (t != null) tab.topColor = t; if (b != null) tab.bottomColor = b }
     }
 
     @android.webkit.JavascriptInterface
-    fun onFixedBottom(fixed: Boolean) { main.post { if (tab.fixedBottom != fixed) { tab.fixedBottom = fixed; if (!fixed) c.barsVisible = true } } }
+    fun onFixedBottom(fixed: Boolean) = CrashLog.guard("JsBridge.onFixedBottom") { onFixedBottom0(fixed) }
+    private fun onFixedBottom0(fixed: Boolean) { main.post { if (tab.fixedBottom != fixed) { tab.fixedBottom = fixed; if (!fixed) c.barsVisible = true } } }
 
     @android.webkit.JavascriptInterface
-    fun onVideoPlaying(json: String) {
+    fun onVideoPlaying(json: String?) = CrashLog.guard("JsBridge.onVideoPlaying") { onVideoPlaying0(json ?: return@guard) }
+    private fun onVideoPlaying0(json: String) {
         runCatching {
             val o = JSONObject(json)
             val v = VideoInfo(o.optString("src"), o.optDouble("time", 0.0), o.optDouble("dur", 0.0), o.optInt("w"), o.optInt("h"), o.optString("title"), o.optString("page"),
@@ -1713,40 +1759,49 @@ class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
 
     /** A DASH manifest the page data contains (Instagram / Facebook / Threads). */
     @android.webkit.JavascriptInterface
-    fun onManifest(xml: String?, page: String?) {
+    fun onManifest(xml: String?, page: String?) = CrashLog.guard("JsBridge.onManifest") { onManifest0(xml, page) }
+    private fun onManifest0(xml: String?, page: String?) {
         val reps = runCatching { com.nymbrows.browser.core.MediaReps.parseMpd(xml ?: return, page) }.getOrNull() ?: return
         if (reps.isNotEmpty()) main.post { tab.addReps(reps) }
     }
 
     /** Instagram "video_versions" (progressive MP4s with audio). */
     @android.webkit.JavascriptInterface
-    fun onVersions(json: String?) {
+    fun onVersions(json: String?) = CrashLog.guard("JsBridge.onVersions") { onVersions0(json) }
+    private fun onVersions0(json: String?) {
         val reps = com.nymbrows.browser.core.MediaReps.parseVersions(json ?: return)
         if (reps.isNotEmpty()) main.post { tab.addReps(reps) }
     }
 
     @android.webkit.JavascriptInterface
-    fun onVideoPaused() { main.post { tab.playingVideo = null } }
+    fun onVideoPaused() = CrashLog.guard("JsBridge.onVideoPaused") { onVideoPaused0() }
+    private fun onVideoPaused0() { main.post { tab.playingVideo = null } }
 
     /** YouTube player error text (sent once per video by the YouTube support script). */
     @android.webkit.JavascriptInterface
-    fun onPlayerError(text: String?) { main.post { c.onPlayerError(tab, text ?: "") } }
+    fun onPlayerError(text: String?) = CrashLog.guard("JsBridge.onPlayerError") { onPlayerError0(text) }
+    private fun onPlayerError0(text: String?) { main.post { c.onPlayerError(tab, text ?: "") } }
 
     @android.webkit.JavascriptInterface
-    fun onMediaElement() { main.post { if (c.settings.mediaDetection && tab.id == c.currentId) c.scanMedia() } }
+    fun onMediaElement() = CrashLog.guard("JsBridge.onMediaElement") { onMediaElement0() }
+    private fun onMediaElement0() { main.post { if (c.settings.mediaDetection && tab.id == c.currentId) c.scanMedia() } }
 
     @android.webkit.JavascriptInterface
-    fun onTouchVideo(on: Boolean) { tab.touchOnVideo = on }
+    fun onTouchVideo(on: Boolean) = CrashLog.guard("JsBridge.onTouchVideo") { onTouchVideo0(on) }
+    private fun onTouchVideo0(on: Boolean) { tab.touchOnVideo = on }
 
     @android.webkit.JavascriptInterface
-    fun trBatch(id: Int, json: String, src: String?) {
+    fun trBatch(id: Int, json: String?, src: String?) = CrashLog.guard("JsBridge.trBatch") { trBatch0(id, json ?: return@guard, src) }
+    private fun trBatch0(id: Int, json: String, src: String?) {
         val texts = runCatching { JSONArray(json).let { a -> (0 until a.length()).map { a.getString(it) } } }.getOrNull() ?: return
         main.post { c.translateBatch(tab, id, texts, src?.takeIf { it.isNotBlank() }) }
     }
 
     @android.webkit.JavascriptInterface
-    fun trState(done: Int, total: Int, errors: Int, msg: String?) { main.post { c.translateState(tab, done, total, errors, msg ?: "") } }
+    fun trState(done: Int, total: Int, errors: Int, msg: String?) = CrashLog.guard("JsBridge.trState") { trState0(done, total, errors, msg) }
+    private fun trState0(done: Int, total: Int, errors: Int, msg: String?) { main.post { c.translateState(tab, done, total, errors, msg ?: "") } }
 
     @android.webkit.JavascriptInterface
-    fun blockElement(selector: String) { main.post { c.blockElement(tab, selector) } }
+    fun blockElement(selector: String?) = CrashLog.guard("JsBridge.blockElement") { blockElement0(selector ?: return@guard) }
+    private fun blockElement0(selector: String) { main.post { c.blockElement(tab, selector) } }
 }

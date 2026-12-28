@@ -58,10 +58,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         controller = BrowserController(this)
         val launchUrl = urlFromIntent(intent)
-        val restored = controller.restoreSession()
+        // v1.5.5 safe start: after a crash soon after launch, restored tabs stay unloaded (they load when
+        // opened) and NymBrows opens on a new tab, so a page that crashes can't stop the app from starting.
+        val safe = com.nymbrows.browser.core.CrashLog.safeStart()
+        val restored = com.nymbrows.browser.core.CrashLog.guard("restoreSession", false) { controller.restoreSession(select = !safe) }
         when {
             launchUrl != null -> controller.newTab(launchUrl).openedByApp = fromApp(intent)
-            !restored -> controller.newTab()
+            !restored || safe -> controller.newTab()
         }
         val app = NymApp.get(this)
         handleSpecialIntent(intent)
@@ -73,6 +76,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             }
         }
         if (savedInstanceState == null) com.nymbrows.browser.updater.AppUpdater.onLaunch(this)
+        if (savedInstanceState == null) offerCrashLog()
+        // Running for a minute counts as a healthy start (ends safe mode).
+        window.decorView.postDelayed({ com.nymbrows.browser.core.CrashLog.markHealthy() }, 60_000)
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             // Download progress notifications; ask once on first launch.
             val p = getSharedPreferences("nym_settings", 0)
@@ -81,6 +87,28 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
             }
         }
+    }
+
+    /** v1.5.5: after a crash, offer to share the crash log (nothing is sent unless the user shares it). */
+    private fun offerCrashLog() {
+        val report = com.nymbrows.browser.core.CrashLog.pendingReport() ?: return
+        runCatching {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("NymBrows closed unexpectedly")
+                .setMessage("A crash log was saved on this phone. Share it with the developer (for example in the Telegram group) so the problem can be fixed. It contains the error details, app and Android versions, and no browsing data.")
+                .setPositiveButton("Share crash log") { _, _ -> shareCrashLog(com.nymbrows.browser.core.CrashLog.shareText()); com.nymbrows.browser.core.CrashLog.clearReport() }
+                .setNegativeButton("Dismiss") { _, _ -> com.nymbrows.browser.core.CrashLog.clearReport() }
+                .setCancelable(false)
+                .show()
+        }.onFailure { com.nymbrows.browser.core.CrashLog.caught("offerCrashLog", it) }
+        if (report.isEmpty()) com.nymbrows.browser.core.CrashLog.clearReport()
+    }
+
+    fun shareCrashLog(text: String) {
+        val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, "NymBrows crash log")
+            .putExtra(Intent.EXTRA_TEXT, text.take(90_000))
+        runCatching { startActivity(Intent.createChooser(send, "Share crash log")) }
     }
 
     override fun onNewIntent(intent: Intent) {

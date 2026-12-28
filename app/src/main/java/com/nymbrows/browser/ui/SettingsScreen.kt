@@ -354,6 +354,9 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
                 SwitchRow("Auto-check for updates", "Once a day when NymBrows starts, only when online", autoUpdates) {
                     autoUpdates = it; com.nymbrows.browser.updater.AppUpdater.setAutoCheckEnabled(updCtx, it)
                 }
+                ClickRow("Share crash log", "Error details for the developer (no browsing data)") {
+                    c.activity.shareCrashLog(com.nymbrows.browser.core.CrashLog.shareText())
+                }
                 Spacer(Modifier.height(8.dp))
                 Text("What's new in 1.5.1", fontWeight = FontWeight.Medium, fontSize = 13.sp)
                 Text("Built-in update checker (Settings › About) with signature-verified installs · now open source under GPL-3.0.",

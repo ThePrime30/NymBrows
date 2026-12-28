@@ -18,13 +18,18 @@ class Settings(context: Context) {
     private inner class Pref<T>(private val key: String, default: T) {
         private val state = mutableStateOf(read(key, default))
         @Suppress("UNCHECKED_CAST")
-        private fun read(k: String, d: T): T = when (d) {
-            is Boolean -> p.getBoolean(k, d) as T
-            is Int -> p.getInt(k, d) as T
-            is Float -> p.getFloat(k, d) as T
-            is Long -> p.getLong(k, d) as T
-            is String -> (p.getString(k, d) ?: d) as T
-            else -> d
+        private fun read(k: String, d: T): T = try {
+            when (d) {
+                is Boolean -> p.getBoolean(k, d) as T
+                is Int -> p.getInt(k, d) as T
+                is Float -> p.getFloat(k, d) as T
+                is Long -> p.getLong(k, d) as T
+                is String -> (p.getString(k, d) ?: d) as T
+                else -> d
+            }
+        } catch (e: ClassCastException) {
+            // v1.5.5: a value saved with another type by an older version: drop it and use the default.
+            CrashLog.caught("Settings key $k", e); runCatching { p.edit().remove(k).apply() }; d
         }
         fun get(): T = state.value
         fun set(v: T) {

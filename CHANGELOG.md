@@ -2,6 +2,19 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
+## [1.5.5] - 2026-12-29 (versionCode 11)
+### Fixed
+- The app could close by itself right after the first page loaded. WebView callbacks and page-bridge calls now
+  accept null values and are guarded, a crashed page renderer is handled instead of taking the whole app down
+  (and a page that keeps crashing is not reloaded in a loop), a saved setting of the wrong type falls back to its
+  default, and the startup steps are guarded. If the app did crash, the next launch restores tabs without loading
+  them and opens a new tab (safe start), so you can get in and share the log.
+### Added
+- Crash log: a crash writes its stack trace, app/Android/WebView versions and recent caught errors to a file, and
+  the next launch offers "Share crash log". It is also in Settings › About.
+### Changed
+- Empty-state text in Playlist, Downloads, History and Bookmarks is centered and padded.
+
 ## [1.5.4] - 2026-12-29 (versionCode 10)
 ### Fixed
 - Fullscreen videos (YouTube and every other site) turn to landscape when the video is wider than tall; portrait

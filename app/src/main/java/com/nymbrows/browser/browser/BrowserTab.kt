@@ -196,6 +196,8 @@ class BrowserTab(val id: Long, val incognito: Boolean, var parentId: Long? = nul
     var sawVideo by mutableStateOf(false)
     var videoBarDismissedFor by mutableStateOf<String?>(null)
     @Volatile var touchOnVideo = false
+    /** v1.5.5: when this tab's renderer last went away (elapsedRealtime), to avoid reload loops. */
+    var rendererGoneAt = 0L
     var trPhase by mutableStateOf(TrPhase.NONE)
     var trDone by mutableIntStateOf(0)
     var trTotal by mutableIntStateOf(0)

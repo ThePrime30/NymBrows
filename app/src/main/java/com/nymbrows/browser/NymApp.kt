@@ -20,11 +20,13 @@ class NymApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // v1.5.5: crash log first, so even a crash while starting up is recorded.
+        com.nymbrows.browser.core.CrashLog.install(this)
         settings = Settings(this)
-        Favicons.init(this)
-        com.nymbrows.browser.download.DownloadEngine.init(this)
-        AdBlocker.setUserRules(settings.customFilters)
-        Thread({ AdBlocker.load(this) }, "adblock-load").apply { priority = Thread.NORM_PRIORITY - 1 }.start()
+        runCatching { Favicons.init(this) }.onFailure { com.nymbrows.browser.core.CrashLog.caught("Favicons.init", it) }
+        runCatching { com.nymbrows.browser.download.DownloadEngine.init(this) }.onFailure { com.nymbrows.browser.core.CrashLog.caught("DownloadEngine.init", it) }
+        runCatching { AdBlocker.setUserRules(settings.customFilters) }.onFailure { com.nymbrows.browser.core.CrashLog.caught("AdBlocker.setUserRules", it) }
+        Thread({ com.nymbrows.browser.core.CrashLog.guard("AdBlocker.load") { AdBlocker.load(this) } }, "adblock-load").apply { priority = Thread.NORM_PRIORITY - 1 }.start()
         runCatching { FilterUpdater.schedule(this) }
     }
 

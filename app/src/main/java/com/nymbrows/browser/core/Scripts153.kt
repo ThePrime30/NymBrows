@@ -34,7 +34,7 @@ object Scripts153 {
             var rab=Response.prototype.arrayBuffer;
             Response.prototype.arrayBuffer=function(){var r=this,u=this.url,m=isMedia(this);return rab.call(this).then(function(b){try{if(u&&b&&m){tag.set(b,u);fpPut(fp(new Uint8Array(b)),u);}}catch(e){}return b;});};
             var bd=Object.getOwnPropertyDescriptor(Response.prototype,'body');
-            if(bd&&bd.get&&window.ReadableStream&&window.ReadableStreamDefaultReader){
+            if(META&&bd&&bd.get&&window.ReadableStream&&window.ReadableStreamDefaultReader){
               Object.defineProperty(Response.prototype,'body',{configurable:true,enumerable:bd.enumerable,get:function(){var s=bd.get.call(this);try{if(s&&!s.__nymU&&isMedia(this))s.__nymU=this.url;}catch(e){}return s;}});
               var gr=ReadableStream.prototype.getReader;
               ReadableStream.prototype.getReader=function(){var r=gr.apply(this,arguments);try{if(this.__nymU){r.__nymU=this.__nymU;r.__nymA={n:0,head:new Uint8Array(256),hn:0,tail:new Uint8Array(64),tn:0};}}catch(e){}return r;};
