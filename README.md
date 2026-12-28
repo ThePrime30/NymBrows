@@ -2,7 +2,7 @@
 
 **NymBrows: the fast, private Android browser.**
 
-**Website:** https://theprime30.github.io/NymBrows/ · [Download the latest APK](https://github.com/ThePrime30/NymBrows/releases/latest) · [Feedback & support (Telegram)](https://t.me/+bIfZ6ErS90UwZjhl) · Instagram [@_vexo69](https://www.instagram.com/_vexo69/)
+**Website:** https://theprime30.github.io/NymBrows/ · [Download the latest APK](https://github.com/ThePrime30/NymBrows/releases/latest) · [Feedback & support (Telegram)](https://t.me/+bIfZ6ErS90UwZjhl) · Instagram [@_vexo69](https://www.instagram.com/_vexo69/) · X [@xos71](https://x.com/xos71) · Email xos71@hotmail.com
 
 **Topics:** `android` `browser` `privacy` `adblock` `open-source` `kotlin` `jetpack-compose` `webview` `android-browser` `ad-blocker` `privacy-browser` `hls-downloader`
 
@@ -276,6 +276,8 @@ EasyList / EasyPrivacy © The EasyList authors (GPLv3 / CC BY-SA 3.0). App icons
 ## Contact
 
 - Instagram: [@_vexo69](https://www.instagram.com/_vexo69/) for questions, feedback and bug reports
+- X: [@xos71](https://x.com/xos71)
+- Email: [xos71@hotmail.com](mailto:xos71@hotmail.com)
 - Feedback & support (Telegram): https://t.me/+bIfZ6ErS90UwZjhl
 - Bug reports and feature requests: [GitHub Issues](https://github.com/ThePrime30/NymBrows/issues)
 - Website (source in `docs/`): https://theprime30.github.io/NymBrows/
