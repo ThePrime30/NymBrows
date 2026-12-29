@@ -29,6 +29,9 @@ object UserAgents {
     @Volatile private var nativeUa: String? = null
     @Volatile private var nativeMeta: UserAgentMetadata? = null
     @Volatile private var metaCaptured = false
+    /** Per WebSettings (weak keys, main thread only): the profile whose Client Hints were last applied. */
+    private val metaApplied = java.util.WeakHashMap<WebSettings, Profile>()
+    private val requestedWithSet = java.util.WeakHashMap<WebSettings, Boolean>()
 
     /** The engine's own user agent, unchanged. */
     fun native(ctx: Context): String {
@@ -96,7 +99,9 @@ object UserAgents {
 
     @android.annotation.SuppressLint("RequiresFeature") // guarded by isFeatureSupported checks
     fun applyProfile(ctx: Context, s: WebSettings, p: Profile): Boolean {
-        val metaOk = runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA) }.getOrDefault(false)
+        // v1.5.3: Client Hints overrides only outside WebView compatibility mode, and only when the profile
+        // changes for these settings (they used to be re-sent on every page start, mid-navigation).
+        val metaOk = WebCompat.feature(WebViewFeature.USER_AGENT_METADATA)
         // Remember the engine's own Client Hints once (read from settings that were never overridden).
         if (metaOk && !metaCaptured) {
             runCatching {
@@ -106,12 +111,15 @@ object UserAgents {
         val ua = forProfile(ctx, p)
         val changed = s.userAgentString != ua
         if (changed) s.userAgentString = ua
-        runCatching {
+        if (s !in requestedWithSet) runCatching {
             // Feature name as a literal: the constant is library-restricted in webkit 1.12.
-            if (WebViewFeature.isFeatureSupported("REQUESTED_WITH_HEADER_ALLOW_LIST"))
+            if (WebCompat.feature("REQUESTED_WITH_HEADER_ALLOW_LIST"))
                 WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, emptySet())
-        }
-        if (metaOk) runCatching {
+            requestedWithSet[s] = true
+        }.onFailure { CrashLog.caught("setRequestedWithHeaderOriginAllowList", it) }
+        // A WebView that was never overridden already sends its own native Client Hints: nothing to set.
+        val untouchedNative = p == Profile.NATIVE && !metaApplied.containsKey(s)
+        if (metaOk && !untouchedNative && metaApplied[s] != p) runCatching {
             when (p) {
                 Profile.NATIVE -> {
                     val md = nativeMeta ?: run {
@@ -147,7 +155,8 @@ object UserAgents {
                     WebSettingsCompat.setUserAgentMetadata(s, md)
                 }
             }
-        }
+            metaApplied[s] = p
+        }.onFailure { CrashLog.caught("setUserAgentMetadata", it) }
         return changed
     }
 }

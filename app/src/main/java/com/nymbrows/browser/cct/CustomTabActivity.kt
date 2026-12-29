@@ -1,5 +1,6 @@
 package com.nymbrows.browser.cct
 
+import com.nymbrows.browser.core.evalJs
 import com.nymbrows.browser.ui.isRedirectCompat
 import android.annotation.SuppressLint
 import android.app.DownloadManager
@@ -214,7 +215,10 @@ class CustomTabActivity : ComponentActivity() {
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         s.allowFileAccess = false
         s.textZoom = app.settings.textZoom
-        if (android.os.Build.VERSION.SDK_INT >= 26) s.safeBrowsingEnabled = true
+        runCatching {
+            if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.SAFE_BROWSING_ENABLE))
+                androidx.webkit.WebSettingsCompat.setSafeBrowsingEnabled(s, true)
+        }
         UserAgents.apply(this, s, false)
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
@@ -334,7 +338,7 @@ class CustomTabActivity : ComponentActivity() {
 
     private fun checkGoogleBlocked(view: WebView) {
         if (!AuthHosts.isGoogleSignIn(view.url)) return
-        view.evaluateJavascript("(function(){var t=(document.body&&document.body.innerText)||'';return /may not be secure|disallowed_useragent|browser or app may not be secure/i.test(t);})()") { r ->
+        view.evalJs("(function(){var t=(document.body&&document.body.innerText)||'';return /may not be secure|disallowed_useragent|browser or app may not be secure/i.test(t);})()") { r ->
             if (r == "true") googleBlocked = true
         }
     }

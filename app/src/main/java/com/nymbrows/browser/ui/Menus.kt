@@ -329,6 +329,8 @@ fun ReaderView(content: ReaderContent, onClose: () -> Unit) {
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 }
             },
+            // v1.5.3: the reader's WebView is destroyed when the reader closes (it used to stay alive).
+            onRelease = { wv -> runCatching { (wv.parent as? android.view.ViewGroup)?.removeView(wv); wv.destroy() } },
             update = { wv ->
                 if (wv.tag != html) { wv.tag = html; wv.loadDataWithBaseURL(content.baseUrl, html, "text/html", "utf-8", null) }
                 wv.settings.textZoom = zoom

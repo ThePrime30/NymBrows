@@ -46,6 +46,10 @@ import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import androidx.webkit.ProfileStore
+import com.nymbrows.browser.core.WebCompat
+import com.nymbrows.browser.core.OriginRules
+import com.nymbrows.browser.core.evalJs
+import com.nymbrows.browser.core.isDestroyedSafe
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.nymbrows.browser.MainActivity
@@ -188,22 +192,34 @@ class BrowserController(val activity: MainActivity) {
     private fun activateTab(active: BrowserTab?) {
         tabs.forEach { t ->
             val wv = t.webView ?: return@forEach
+            if (wv.destroyed) return@forEach
             if (t === active) {
                 wv.onResume()
-                runCatching { wv.settings.offscreenPreRaster = true }
+                if (!WebCompat.enabled) runCatching { wv.settings.offscreenPreRaster = true }
                 // The visible tab's renderer gets top priority (smoother YouTube / Instagram / Facebook).
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                    runCatching { wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+                setRendererPriority(t, wv, visible = true)
             } else {
-                runCatching { wv.settings.offscreenPreRaster = false }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                    runCatching { wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
+                if (!WebCompat.enabled) runCatching { wv.settings.offscreenPreRaster = false }
+                setRendererPriority(t, wv, visible = false)
                 // Pause only tabs that are not playing any audio/video (checked on the page itself).
-                if (t.playingVideo == null && !t.showHome) wv.evaluateJavascript(MEDIA_PLAYING_JS) { r ->
+                if (t.playingVideo == null && !t.showHome) wv.evalJs(MEDIA_PLAYING_JS) { r ->
                     if (r != "true" && t.id != currentId && t.webView === wv) wv.onPause()
                 }
             }
         }
+    }
+
+    /**
+     * v1.5.3: renderer priority only on API 26+, never in compatibility mode, only when it changes, and
+     * never waived when not visible (all WebViews share one renderer process; a waived priority lets
+     * Android kill it while the app is in the background, which every WebView then has to survive).
+     */
+    private fun setRendererPriority(t: BrowserTab, wv: NymWebView, visible: Boolean) {
+        if (WebCompat.enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.O || wv.destroyed) return
+        val priority = if (visible) WebView.RENDERER_PRIORITY_IMPORTANT else WebView.RENDERER_PRIORITY_BOUND
+        if (t.rendererPriority == priority) return
+        runCatching { wv.setRendererPriorityPolicy(priority, false) }
+            .onSuccess { t.rendererPriority = priority }.onFailure { CrashLog.caught("setRendererPriorityPolicy", it) }
     }
 
     /**
@@ -216,9 +232,8 @@ class BrowserController(val activity: MainActivity) {
         activateTab(current)
     }
 
-    private val multiProfile: Boolean by lazy {
-        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }.getOrDefault(false)
-    }
+    /** Separate incognito profile (androidx.webkit MULTI_PROFILE); off in WebView compatibility mode. */
+    private val multiProfile: Boolean by lazy { WebCompat.feature(WebViewFeature.MULTI_PROFILE) }
     val incognitoIsolated: Boolean get() = multiProfile
 
     // ---------------------------------------------------------------- tabs
@@ -280,17 +295,25 @@ class BrowserController(val activity: MainActivity) {
     }
 
     private fun destroy(tab: BrowserTab) {
+        // v1.5.3: the tab's document-start script handlers belong to this WebView and die with it. They are
+        // dropped without remove(): calling into a handler of a destroyed WebView is not allowed.
+        tab.scriptHandlers.clear()
+        tab.rendererPriority = -1
         tab.webView?.let { wv ->
-            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-            wv.stopLoading(); wv.onScroll = null
-            wv.destroy()
+            runCatching { (wv.parent as? android.view.ViewGroup)?.removeView(wv) }
+            if (!wv.destroyed) { runCatching { wv.stopLoading() }; wv.onScroll = null }
+            runCatching { wv.destroy() }.onFailure { CrashLog.caught("WebView.destroy", it) }
         }
         tab.webView = null
     }
 
     private fun clearIncognito() {
         if (multiProfile) {
-            main.postDelayed({ runCatching { ProfileStore.getInstance().deleteProfile(INCOGNITO_PROFILE) } }, 500)
+            // Only once no incognito WebView is left (a profile in use can't be deleted).
+            main.postDelayed({
+                if (tabs.none { it.incognito && it.webView != null })
+                    runCatching { ProfileStore.getInstance().deleteProfile(INCOGNITO_PROFILE) }.onFailure { CrashLog.caught("deleteProfile", it) }
+            }, 500)
         }
     }
 
@@ -388,13 +411,15 @@ class BrowserController(val activity: MainActivity) {
     fun ensureWebView(tab: BrowserTab): NymWebView {
         tab.webView?.let { return it }
         val wv = NymWebView(webContext())
-        if (settings.pureBlackWeb) wv.setBackgroundColor(android.graphics.Color.BLACK)
+        // v1.5.3: setProfile must be the first call on a new WebView (before setBackgroundColor, settings,
+        // clients…); any earlier call makes recent WebViews refuse it.
         if (tab.incognito && multiProfile) {
             runCatching {
                 ProfileStore.getInstance().getOrCreateProfile(INCOGNITO_PROFILE)
                 WebViewCompat.setProfile(wv, INCOGNITO_PROFILE)
-            }
+            }.onFailure { CrashLog.caught("setProfile", it) }
         }
+        if (settings.pureBlackWeb) wv.setBackgroundColor(android.graphics.Color.BLACK)
         wv.layoutParams = android.view.ViewGroup.LayoutParams(-1, -1)
         wv.isFocusable = true; wv.isFocusableInTouchMode = true
         tab.webView = wv
@@ -406,10 +431,10 @@ class BrowserController(val activity: MainActivity) {
         tab.onMediaAdded = { probeMedia(tab, it) }
         wv.setFindListener { ordinal, matches, _ -> findOrdinal = ordinal; findMatches = matches }
         applyScrollSettings(tab)
-        if (tab.id != currentId) { runCatching { wv.settings.offscreenPreRaster = false } } else runCatching { wv.settings.offscreenPreRaster = true }
+        if (!WebCompat.enabled) runCatching { wv.settings.offscreenPreRaster = tab.id == currentId }
         wv.setOnLongClickListener { handleLongPress(wv) }
         wv.onTranslateSelection = { mode ->
-            wv.evaluateJavascript(Scripts14.SELECTION) { r ->
+            wv.evalJs(Scripts14.SELECTION) { r ->
                 val text = runCatching { JSONArray("[$r]").getString(0) }.getOrDefault("").trim()
                 runCatching { mode.finish() }
                 if (text.isNotBlank()) translateSelection(text)
@@ -457,7 +482,7 @@ class BrowserController(val activity: MainActivity) {
 
     private fun applyPureBlack(view: WebView, tab: BrowserTab) {
         if (!settings.javaScript) return
-        view.evaluateJavascript(if (pureBlackFor(tab, view.url)) Scripts14.PURE_BLACK_ON else Scripts14.PURE_BLACK_OFF, null)
+        view.evalJs(if (pureBlackFor(tab, view.url)) Scripts14.PURE_BLACK_ON else Scripts14.PURE_BLACK_OFF, null)
     }
 
     /** Page menu: turn pure black off / on for the current site. */
@@ -472,9 +497,8 @@ class BrowserController(val activity: MainActivity) {
         show(if (h in ex) "Pure black off on $h" else "Pure black on for $h")
     }
 
-    private val docStartSupported: Boolean by lazy {
-        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)
-    }
+    /** Document-start scripts (androidx.webkit); off in WebView compatibility mode (evaluateJavascript fallback). */
+    private val docStartSupported: Boolean by lazy { WebCompat.feature(WebViewFeature.DOCUMENT_START_SCRIPT) }
 
     private fun ytShieldOn() = settings.shieldDisabledHosts.none { it == "youtube.com" || it.endsWith(".youtube.com") }
 
@@ -483,12 +507,16 @@ class BrowserController(val activity: MainActivity) {
      * pop-up / click-jacking guard. Called on WebView creation and whenever settings or shields change.
      */
     fun installScripts(tab: BrowserTab) {
-        val wv = tab.webView ?: return
-        tab.scriptHandlers.forEach { runCatching { it.remove() } }
+        val wv = tab.webView ?: run { tab.scriptHandlers.clear(); return }
+        if (wv.destroyed) { tab.scriptHandlers.clear(); return }
+        tab.scriptHandlers.forEach { runCatching { it.remove() }.onFailure { e -> CrashLog.caught("ScriptHandler.remove", e) } }
         tab.scriptHandlers.clear()
         if (!docStartSupported) return
+        val added = HashSet<String>()
         // Each script is registered on its own: one refused by an older WebView never drops the others.
+        // Rules are checked before use (valid scheme://host patterns or "*", no duplicates).
         fun add(script: String, rules: Set<String>) {
+            if (wv.destroyed || !OriginRules.valid(rules) || !added.add(rules.sorted().joinToString(",") + "\u0000" + script)) return
             runCatching { WebViewCompat.addDocumentStartJavaScript(wv, script, rules) }
                 .onSuccess { tab.scriptHandlers.add(it) }.onFailure { CrashLog.caught("addDocumentStartJavaScript", it) }
         }
@@ -516,19 +544,24 @@ class BrowserController(val activity: MainActivity) {
         }
     }
 
-    /** Fallback for WebViews without document-start scripts: inject as early as the page lets us. */
+    /**
+     * Fallback for WebViews without document-start scripts (old WebViews, compatibility mode): the same
+     * scripts run with evaluateJavascript once the page has finished loading (v1.5.3: no longer in
+     * onPageStarted, where the script could land in the outgoing document).
+     */
     private fun injectEarlyFallback(view: WebView, tab: BrowserTab) {
         if (docStartSupported) return
-        if (AuthHosts.isTrusted(tab.pageUrl)) return
-        view.evaluateJavascript(Scripts153.VIDEO_WATCH, null)
-        tab.pageHost?.let { h -> if (isYouTube(h)) { view.evaluateJavascript(Scripts.YOUTUBE_SUPPORT, null); view.evaluateJavascript(Scripts153.YT_PAUSE_GUARD, null) } }
-        if (settings.fingerprintProtection) view.evaluateJavascript(Scripts14.fingerprint(settings.shieldDisabledHosts), null)
+        if (!settings.javaScript || AuthHosts.isTrusted(tab.pageUrl)) return
+        if (settings.doNotTrack) view.evalJs(Scripts.DNT, null)
+        view.evalJs(Scripts153.VIDEO_WATCH, null)
+        tab.pageHost?.let { h -> if (isYouTube(h)) { view.evalJs(Scripts.YOUTUBE_SUPPORT, null); view.evalJs(Scripts153.YT_PAUSE_GUARD, null) } }
+        if (settings.fingerprintProtection) view.evalJs(Scripts14.fingerprint(settings.shieldDisabledHosts), null)
         if (!tab.shieldOn || !settings.adBlock) return
         val host = tab.pageHost ?: return
-        if (!isYouTube(host)) view.evaluateJavascript(videoAdSkipScript(), null)
+        if (!isYouTube(host)) view.evalJs(videoAdSkipScript(), null)
         if (!settings.aggressiveBlocking) return
-        if (host == "youtube.com" || host.endsWith(".youtube.com")) view.evaluateJavascript(Scripts.YOUTUBE_ADBLOCK, null)
-        view.evaluateJavascript(Scripts.antiPopup(settings.shieldDisabledHosts), null)
+        if (host == "youtube.com" || host.endsWith(".youtube.com")) view.evalJs(Scripts.YOUTUBE_ADBLOCK, null)
+        view.evalJs(Scripts.antiPopup(settings.shieldDisabledHosts), null)
     }
 
     /** Pre-roll ad skipper, switched off on sites in the shield panel's list (and where the shield is off). */
@@ -586,7 +619,11 @@ class BrowserController(val activity: MainActivity) {
             s.cacheMode = WebSettings.LOAD_NO_CACHE
             @Suppress("DEPRECATION") s.saveFormData = false
         } else s.cacheMode = WebSettings.LOAD_DEFAULT
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) s.safeBrowsingEnabled = true
+        // Safe Browsing through androidx.webkit, behind its feature check (v1.5.3).
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE))
+                androidx.webkit.WebSettingsCompat.setSafeBrowsingEnabled(s, true)
+        }.onFailure { CrashLog.caught("setSafeBrowsingEnabled", it) }
         applyCookies(tab)
     }
 
@@ -649,7 +686,7 @@ class BrowserController(val activity: MainActivity) {
         settings.webNightMode = !settings.webNightMode
         tabs.forEach { t ->
             applySettings(t)
-            t.webView?.evaluateJavascript(if (settings.webNightMode && !settings.pureBlackWeb) Scripts.NIGHT_ON else Scripts.NIGHT_OFF, null)
+            t.webView?.evalJs(if (settings.webNightMode && !settings.pureBlackWeb) Scripts.NIGHT_ON else Scripts.NIGHT_OFF, null)
         }
     }
 
@@ -681,18 +718,18 @@ class BrowserController(val activity: MainActivity) {
         if (!settings.javaScript) { show("Turn on JavaScript to translate pages"); return }
         t.trTarget = target; t.trPhase = TrPhase.TRANSLATING; t.trDone = 0; t.trTotal = 0
         t.trShowingOriginal = false; t.trError = null; t.trBarHidden = false; t.trOfferDismissed = true
-        wv.evaluateJavascript(Scripts14.translator(target, bilingual), null)
+        wv.evalJs(Scripts14.translator(target, bilingual), null)
     }
 
     fun showOriginal(tab: BrowserTab? = current, original: Boolean) {
         val t = tab ?: return
-        t.webView?.evaluateJavascript("window.__nymTr&&window.__nymTr.show(${!original})", null)
+        t.webView?.evalJs("window.__nymTr&&window.__nymTr.show(${!original})", null)
         t.trShowingOriginal = original
     }
 
     fun stopTranslate(tab: BrowserTab? = current) {
         val t = tab ?: return
-        t.webView?.evaluateJavascript("window.__nymTr&&window.__nymTr.stop()", null)
+        t.webView?.evalJs("window.__nymTr&&window.__nymTr.stop()", null)
         t.trPhase = TrPhase.NONE; t.trShowingOriginal = false
     }
 
@@ -702,10 +739,10 @@ class BrowserController(val activity: MainActivity) {
         uiScope.launch {
             try {
                 val r = Translator.translate(activity, texts, src, target)
-                wv.evaluateJavascript("window.__nymTr&&window.__nymTr.done($id,${JSONArray(r.texts)})", null)
+                wv.evalJs("window.__nymTr&&window.__nymTr.done($id,${JSONArray(r.texts)})", null)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                wv.evaluateJavascript("window.__nymTr&&window.__nymTr.fail($id,${JSONObject.quote(e.message ?: "error")})", null)
+                wv.evalJs("window.__nymTr&&window.__nymTr.fail($id,${JSONObject.quote(e.message ?: "error")})", null)
             }
         }
     }
@@ -742,12 +779,12 @@ class BrowserController(val activity: MainActivity) {
     private fun afterLoadTranslate(tab: BrowserTab, view: WebView) {
         if (!settings.javaScript) return
         if (AuthHosts.isTrusted(view.url)) return
-        view.evaluateJavascript("(document.documentElement.lang||'')") { r -> CrashLog.guard("afterLoadTranslate") {
+        view.evalJs("(document.documentElement.lang||'')") { r -> CrashLog.guard("afterLoadTranslate") {
             val lang = runCatching { JSONArray("[$r]").getString(0) }.getOrDefault("").trim().lowercase().substringBefore('_').ifBlank { null }
             tab.pageLang = lang?.let { if (it.startsWith("zh")) (if (it.contains("tw") || it.contains("hant") || it.contains("hk")) "zh-TW" else "zh") else it.substringBefore('-') }
-            if (tab.trPhase != TrPhase.NONE) return@evaluateJavascript
-            val host = tab.pageHost ?: return@evaluateJavascript
-            if (host in settings.translateNeverSites) return@evaluateJavascript
+            if (tab.trPhase != TrPhase.NONE) return@evalJs
+            val host = tab.pageHost ?: return@evalJs
+            if (host in settings.translateNeverSites) return@evalJs
             val target = settings.translateTarget
             val auto = settings.translateAutoSites.any { host == it || host.endsWith(".$it") } ||
                 (tab.pageLang != null && !sameLang(tab.pageLang, target) && tab.pageLang in settings.translateAutoLangs)
@@ -772,7 +809,7 @@ class BrowserController(val activity: MainActivity) {
         val wv = current?.webView ?: return
         pickerActive = true
         val bottom = ((PIECE_BOTTOM_DP + 30))
-        wv.evaluateJavascript("window.__nymPickBottom=$bottom;" + Scripts14.PICKER, null)
+        wv.evalJs("window.__nymPickBottom=$bottom;" + Scripts14.PICKER, null)
         show("Tap the element to hide")
     }
 
@@ -786,7 +823,7 @@ class BrowserController(val activity: MainActivity) {
 
     fun reloadUserRules() {
         AdBlocker.setUserRules(settings.customFilters)
-        tabs.forEach { t -> t.webView?.let { wv -> if (!t.showHome) wv.evaluateJavascript(Scripts14.userCss(AdBlocker.userCssFor(t.pageHost)), null) } }
+        tabs.forEach { t -> t.webView?.let { wv -> if (!t.showHome) wv.evalJs(Scripts14.userCss(AdBlocker.userCssFor(t.pageHost)), null) } }
     }
 
     fun share() {
@@ -830,7 +867,7 @@ class BrowserController(val activity: MainActivity) {
     fun openReader() {
         val t = current ?: return
         val wv = t.webView ?: return
-        wv.evaluateJavascript(Scripts.READER_EXTRACT) { res ->
+        wv.evalJs(Scripts.READER_EXTRACT) { res ->
             runCatching {
                 val jsonStr = JSONArray("[$res]").getString(0)
                 val o = JSONObject(jsonStr)
@@ -845,13 +882,13 @@ class BrowserController(val activity: MainActivity) {
         val wv = current?.webView ?: return
         if (customView != null) { activity.enterPip(); return }
         pendingPip = true
-        wv.evaluateJavascript(Scripts.VIDEO_FULLSCREEN) { r ->
+        wv.evalJs(Scripts.VIDEO_FULLSCREEN) { r ->
             if (r?.contains("none") == true) { pendingPip = false; show("No video found on this page") }
             else main.postDelayed({ if (pendingPip && customView == null) { pendingPip = false; activity.enterPip() } }, 1200)
         }
     }
 
-    fun scanMedia() { current?.webView?.evaluateJavascript(Scripts.MEDIA_SCAN, null) }
+    fun scanMedia() { current?.webView?.evalJs(Scripts.MEDIA_SCAN, null) }
 
     fun copy(text: String) {
         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1066,7 +1103,7 @@ class BrowserController(val activity: MainActivity) {
      */
     fun pickVideo(tab: BrowserTab, cb: (VideoCandidate?, List<VideoCandidate>) -> Unit) {
         val wv = tab.webView ?: run { cb(null, emptyList()); return }
-        wv.evaluateJavascript("window.__nymVideoList?window.__nymVideoList():'null'") { r ->
+        wv.evalJs("window.__nymVideoList?window.__nymVideoList():'null'") { r ->
             val list = VideoPick.parseList(r)
             cb(VideoPick.choose(list), list)
         }
@@ -1082,7 +1119,7 @@ class BrowserController(val activity: MainActivity) {
         val wv = tab.webView ?: return
         if (isYouTubeTab(tab)) {
             // YouTube is never played natively: the page's own player goes fullscreen / floats.
-            if (pip) floatVideo() else wv.evaluateJavascript(Scripts153.PAGE_FULLSCREEN, null)
+            if (pip) floatVideo() else wv.evalJs(Scripts153.PAGE_FULLSCREEN, null)
             return
         }
         pickVideo(tab) { c, _ ->
@@ -1094,7 +1131,7 @@ class BrowserController(val activity: MainActivity) {
             }
             val pos = (c.time * 1000).toLong()
             val offer = buildOfferNow(tab, c, st)
-            wv.evaluateJavascript("window.__nymVideoPause&&window.__nymVideoPause()", null)
+            wv.evalJs("window.__nymVideoPause&&window.__nymVideoPause()", null)
             openPlayer(st.url, captionOr(tab, c), emptyList(), tab, pos, pip, st.audioUrl, offer)
         }
     }
@@ -1137,7 +1174,7 @@ class BrowserController(val activity: MainActivity) {
                 }
                 val base = buildOfferNow(tab, c, st).copy(preferPrivate = playlist)
                 val wv = tab.webView ?: return@launch
-                wv.evaluateJavascript("(function(){try{var i=${c.index};return JSON.stringify({cap:window.__nymCaption?__nymCaption(i):'',frame:window.__nymFrame?__nymFrame(i,360):'',poster:window.__nymPosterOf?__nymPosterOf(i):''});}catch(e){return '{}';}})()") { r ->
+                wv.evalJs("(function(){try{var i=${c.index};return JSON.stringify({cap:window.__nymCaption?__nymCaption(i):'',frame:window.__nymFrame?__nymFrame(i,360):'',poster:window.__nymPosterOf?__nymPosterOf(i):''});}catch(e){return '{}';}})()") { r ->
                     val o = runCatching { JSONObject(if (r != null && r.startsWith("\"")) JSONArray("[$r]").getString(0) else r ?: "{}") }.getOrNull() ?: JSONObject()
                     val cap = o.optString("cap").trim().ifBlank { base.title }
                     val frame = o.optString("frame"); val poster = o.optString("poster")
@@ -1208,7 +1245,7 @@ class BrowserController(val activity: MainActivity) {
                 val tab = tabs.firstOrNull { it.webView === wv }
                 // On YouTube a long press belongs to the site (hold for 2x speed).
                 if (tab != null && tab.touchOnVideo && !isYouTubeTab(tab)) {
-                    wv.evaluateJavascript("window.__nymLongVideo?window.__nymLongVideo():'null'") { r -> parseVideo(r)?.let { linkMenu = LinkMenu(null, null, null, it) } }
+                    wv.evalJs("window.__nymLongVideo?window.__nymLongVideo():'null'") { r -> parseVideo(r)?.let { linkMenu = LinkMenu(null, null, null, it) } }
                     true
                 } else false
             }
@@ -1324,7 +1361,7 @@ class BrowserController(val activity: MainActivity) {
             return true
         }
 
-        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) { if (view == null || url == null) return; CrashLog.guard("onPageStarted") { onPageStarted0(view, url, favicon) } }
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) { if (view == null || url == null || view.isDestroyedSafe) return; CrashLog.guard("onPageStarted") { onPageStarted0(view, url, favicon) } }
         private fun onPageStarted0(view: WebView, url: String, favicon: Bitmap?) {
             if (ExternalLinks.isExternalScheme(url)) {
                 view.stopLoading()
@@ -1356,24 +1393,24 @@ class BrowserController(val activity: MainActivity) {
                 }
                 if (url.startsWith("http")) tab.popupGuard = null
             }
-            injectEarlyFallback(view, tab)
             if (!upgradeMatches(url)) tab.upgradedFrom = null
         }
 
         private fun upgradeMatches(url: String) = tab.upgradedFrom?.let { url == it.replaceFirst("http://", "https://") } ?: false
 
-        override fun onPageCommitVisible(view: WebView?, url: String?) { if (view == null || url == null) return; CrashLog.guard("onPageCommitVisible") { onPageCommitVisible0(view, url) } }
+        override fun onPageCommitVisible(view: WebView?, url: String?) { if (view == null || url == null || view.isDestroyedSafe) return; CrashLog.guard("onPageCommitVisible") { onPageCommitVisible0(view, url) } }
         private fun onPageCommitVisible0(view: WebView, url: String) {
             injectPageScripts(view)
             injectLayoutScripts(view)
             if (settings.pureBlackWeb) applyPureBlack(view, tab)
         }
 
-        override fun onPageFinished(view: WebView?, url: String?) { if (view == null || url == null) return; CrashLog.guard("onPageFinished") { onPageFinished0(view, url) } }
+        override fun onPageFinished(view: WebView?, url: String?) { if (view == null || url == null || view.isDestroyedSafe) return; CrashLog.guard("onPageFinished") { onPageFinished0(view, url) } }
         private fun onPageFinished0(view: WebView, url: String) {
             tab.loading = false
             tab.progress = 100
             tab.canGoBack = view.canGoBack(); tab.canGoForward = view.canGoForward()
+            injectEarlyFallback(view, tab)
             injectPageScripts(view)
             injectLayoutScripts(view)
             if (settings.pureBlackWeb) applyPureBlack(view, tab)
@@ -1381,13 +1418,13 @@ class BrowserController(val activity: MainActivity) {
             afterLoadTranslate(tab, view)
             runUserScripts(view)
             if (AuthHosts.isGoogleSignIn(url)) checkGoogleBlocked(tab, view)
-            if (settings.mediaDetection) view.evaluateJavascript(Scripts.MEDIA_SCAN, null)
+            if (settings.mediaDetection) view.evalJs(Scripts.MEDIA_SCAN, null)
             if (!tab.incognito && !tab.showHome) app.history.record(view.title ?: tab.title, url)
             if (!tab.incognito) runCatching { CookieManager.getInstance().flush() }
             if (tab.id == currentId) saveSession()
         }
 
-        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) { if (view == null || url == null) return; CrashLog.guard("doUpdateVisitedHistory") { doUpdateVisitedHistory0(view, url, isReload) } }
+        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) { if (view == null || url == null || view.isDestroyedSafe) return; CrashLog.guard("doUpdateVisitedHistory") { doUpdateVisitedHistory0(view, url, isReload) } }
         private fun doUpdateVisitedHistory0(view: WebView, url: String, isReload: Boolean) {
             if (tab.url != null && tab.url != url && !tab.loading) {
                 // Single-page-app navigation: re-check colours / bottom bar once the new view has rendered.
@@ -1468,15 +1505,15 @@ class BrowserController(val activity: MainActivity) {
         if (AuthHosts.isTrusted(view.url)) return
         if (tab.shieldOn && settings.adBlock && settings.cosmeticFilter && AdBlocker.loaded) {
             val host = UrlUtil.host(view.url) ?: tab.pageHost
-            view.evaluateJavascript(Scripts.cosmetic(AdBlocker.cssFor(host)), null)
+            view.evalJs(Scripts.cosmetic(AdBlocker.cssFor(host)), null)
             // Generic token scanning watches the whole DOM; heavy single-page apps (YouTube, Instagram,
             // Facebook) re-render constantly, so they only get their site-specific CSS (smoother scrolling).
-            if (host == null || !isHeavyApp(host)) view.evaluateJavascript(Scripts.COSMETIC_TOKENS, null)
+            if (host == null || !isHeavyApp(host)) view.evalJs(Scripts.COSMETIC_TOKENS, null)
         }
-        if (settings.webNightMode && !settings.pureBlackWeb) view.evaluateJavascript(Scripts.NIGHT_ON, null)
+        if (settings.webNightMode && !settings.pureBlackWeb) view.evalJs(Scripts.NIGHT_ON, null)
         if (tab.shieldOn && settings.adBlock) {
             val css = AdBlocker.userCssFor(UrlUtil.host(view.url) ?: tab.pageHost)
-            if (css.isNotBlank()) view.evaluateJavascript(Scripts14.userCss(css), null)
+            if (css.isNotBlank()) view.evalJs(Scripts14.userCss(css), null)
         }
     }
 
@@ -1484,12 +1521,12 @@ class BrowserController(val activity: MainActivity) {
     private fun injectLayoutScripts(view: WebView) {
         if (!settings.javaScript) return
         if (AuthHosts.isTrusted(view.url)) return
-        view.evaluateJavascript(Scripts14.PAGE_COLORS, null)
+        view.evalJs(Scripts14.PAGE_COLORS, null)
         run {
             val navDp = (activity.window.decorView.rootWindowInsets?.let {
                 androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(it).getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom
             } ?: 0) / activity.resources.displayMetrics.density
-            view.evaluateJavascript(Scripts14.spacer((PIECE_BOTTOM_DP + navDp).toInt()), null)
+            view.evalJs(Scripts14.spacer((PIECE_BOTTOM_DP + navDp).toInt()), null)
         }
     }
 
@@ -1506,13 +1543,13 @@ class BrowserController(val activity: MainActivity) {
                 if (!o.optBoolean("on", true)) continue
                 val m = o.optString("match").trim().lowercase()
                 val hit = m == "*" || m.split(',').map { it.trim().removePrefix("*.") }.any { it.isNotEmpty() && (host == it || host.endsWith(".$it")) }
-                if (hit) view.evaluateJavascript("(function(){try{" + o.optString("code") + "\n}catch(e){console.error('NymBrows userscript',e)}})();", null)
+                if (hit) view.evalJs("(function(){try{" + o.optString("code") + "\n}catch(e){console.error('NymBrows userscript',e)}})();", null)
             }
         }
     }
 
     private inner class Chrome(private val tab: BrowserTab) : WebChromeClient() {
-        override fun onProgressChanged(view: WebView?, newProgress: Int) { if (view == null) return; CrashLog.guard("onProgressChanged") { onProgressChanged0(view, newProgress) } }
+        override fun onProgressChanged(view: WebView?, newProgress: Int) { if (view == null || view.isDestroyedSafe) return; CrashLog.guard("onProgressChanged") { onProgressChanged0(view, newProgress) } }
         private fun onProgressChanged0(view: WebView, newProgress: Int) {
             tab.progress = newProgress
             tab.loading = newProgress < 100
@@ -1644,11 +1681,11 @@ class BrowserController(val activity: MainActivity) {
         var tries = 0
         fun check() {
             if (customView == null || tab.webView !== wv) return
-            wv.evaluateJavascript(js) { r -> CrashLog.guard("fullscreenOrientation") {
+            wv.evalJs(js) { r -> CrashLog.guard("fullscreenOrientation") {
                 val m = Regex("(\\d+)x(\\d+)").find(r ?: "")
-                if (m == null) { if (++tries < 5) main.postDelayed({ check() }, 400L * tries); return@evaluateJavascript }
+                if (m == null) { if (++tries < 5) main.postDelayed({ check() }, 400L * tries); return@evalJs }
                 val w = m.groupValues[1].toInt(); val h = m.groupValues[2].toInt()
-                if (customView == null || w <= 0 || h <= 0) return@evaluateJavascript
+                if (customView == null || w <= 0 || h <= 0) return@evalJs
                 if (w > h * 1.05f) {
                     // Some OEM builds / Android 8.0 throw here (e.g. "Only fullscreen opaque activities can request orientation").
                     runCatching {
@@ -1691,7 +1728,7 @@ class BrowserController(val activity: MainActivity) {
 
     private fun checkGoogleBlocked(tab: BrowserTab, view: WebView) {
         if (!AuthHosts.isGoogleSignIn(view.url)) return
-        view.evaluateJavascript("(function(){var t=(document.body&&document.body.innerText)||'';return /may not be secure|disallowed_useragent/i.test(t);})()") { r -> CrashLog.guard("checkGoogleBlocked") {
+        view.evalJs("(function(){var t=(document.body&&document.body.innerText)||'';return /may not be secure|disallowed_useragent/i.test(t);})()") { r -> CrashLog.guard("checkGoogleBlocked") {
             if (r == "true") tab.googleBlocked = true }
         }
     }
@@ -1740,7 +1777,7 @@ class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
         if (!tab.shieldOn) return
         val tokens = runCatching { JSONArray(json).let { a -> (0 until a.length()).map { a.getString(it) } } }.getOrNull() ?: return
         val css = AdBlocker.cssForTokens(tokens, tab.pageHost)
-        if (css.isNotEmpty()) main.post { tab.webView?.evaluateJavascript(Scripts.cosmeticAppend(css), null) }
+        if (css.isNotEmpty()) main.post { tab.webView?.evalJs(Scripts.cosmeticAppend(css), null) }
     }
 
     @android.webkit.JavascriptInterface

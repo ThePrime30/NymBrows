@@ -2,6 +2,27 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
+## [1.5.3] - 2026-12-29 (versionCode 12) - WebView compatibility
+### Fixed
+- The app could close right after a page loaded with the newest Android System WebView (160.x). Audit fixes:
+  the incognito WebView profile is now set before any other call on a new WebView; document-start script handlers
+  are never called after their WebView was destroyed (crashed tab / theme rebuild) and their origin rules are
+  validated and de-duplicated; Client Hints (user-agent metadata) are no longer re-sent on every page start,
+  only when the UA profile changes; renderer priority is set only when it changes and is never waived; every
+  evaluateJavascript goes through a guard (no destroyed WebView, no oversized script, callback errors caught);
+  Safe Browsing is enabled through androidx.webkit behind its feature check; the reader view's WebView is
+  destroyed when the reader closes; the incognito profile is deleted only once no incognito WebView is left.
+### Added
+- Crash log: Android's own exit reasons (ApplicationExitInfo, Android 11+) for the last 3 exits, with the
+  native tombstone / ANR trace (capped at 64 KB) for crashes the Java handler never sees. Every log names the
+  WebView package and version.
+- WebView compatibility mode (Settings › About): turns on by itself after a native crash, a crash within 60 s
+  of start or a WebView renderer exit, and uses only basic WebView features (no profiles, no document-start
+  scripts, no renderer priority, no Client Hints overrides). It turns off by itself after a WebView update.
+### Changed
+- Pure black websites: near-black greys up to #363636 (still neutral only) become black, so Google's #303134
+  search box turns black too.
+
 ## [1.5.5] - 2026-12-29 (versionCode 11)
 ### Fixed
 - The app could close by itself right after the first page loaded. WebView callbacks and page-bridge calls now

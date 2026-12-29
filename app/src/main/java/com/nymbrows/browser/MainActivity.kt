@@ -78,7 +78,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (savedInstanceState == null) com.nymbrows.browser.updater.AppUpdater.onLaunch(this)
         if (savedInstanceState == null) offerCrashLog()
         // Running for a minute counts as a healthy start (ends safe mode).
-        window.decorView.postDelayed({ com.nymbrows.browser.core.CrashLog.markHealthy() }, 60_000)
+        window.decorView.postDelayed({ com.nymbrows.browser.core.CrashLog.markHealthy(); com.nymbrows.browser.core.WebCompat.markHealthy(this) }, 60_000)
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             // Download progress notifications; ask once on first launch.
             val p = getSharedPreferences("nym_settings", 0)

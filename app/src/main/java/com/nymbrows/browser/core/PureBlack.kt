@@ -6,14 +6,14 @@ package com.nymbrows.browser.core
  * The Kotlin functions and the JavaScript in [CLASSIFY_JS] implement the same rules with the same
  * constants, so the unit tests on the Kotlin side cover the logic the page script runs.
  *
- * - A near-black grey is an opaque-enough colour whose channels are all <= [MAX] (0x30) and which is
+ * - A near-black grey is an opaque-enough colour whose channels are all <= [MAX] (0x36) and which is
  *   roughly neutral (largest minus smallest channel <= [SPREAD]). Dark-mode card and band colours such
- *   as #1f1f1f, #202124, #2a2a2a qualify; dark blue, dark red or a 50 % black scrim do not.
+ *   as #1f1f1f, #202124, #2a2a2a and Google's search box #303134 qualify; dark blue, dark red or a 50 % black scrim do not.
  * - Surfaces in that range become #000; borders and separators in that range become #1a1a1a.
  * - Text is only touched when it is very dark (it would be unreadable on black): it is lifted to [TEXT].
  */
 object PureBlack {
-    const val MAX = 0x30
+    const val MAX = 0x36
     const val SPREAD = 0x14
     /** Minimum alpha for a background / border to count as a solid surface. */
     const val MIN_ALPHA = 0.6
@@ -37,7 +37,7 @@ object PureBlack {
         return Rgba(r, g, b, a)
     }
 
-    /** All channels <= 0x30, roughly neutral and opaque enough. Pure #000 is included. */
+    /** All channels <= 0x36, roughly neutral and opaque enough. Pure #000 is included. */
     fun isNearBlackGrey(c: Rgba?): Boolean {
         if (c == null || c.a < MIN_ALPHA) return false
         val mx = maxOf(c.r, c.g, c.b); val mn = minOf(c.r, c.g, c.b)

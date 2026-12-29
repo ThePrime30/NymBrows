@@ -2,6 +2,7 @@
 
 package com.nymbrows.browser.ui
 
+import com.nymbrows.browser.core.evalJs
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -105,7 +106,7 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
             c.selectionTr != null -> c.selectionTr = null
             c.qualitySheetPlaylist != null -> c.qualitySheetPlaylist = null
             c.downloadOffer != null -> c.downloadOffer = null
-            c.pickerActive -> { c.pickerActive = false; c.current?.webView?.evaluateJavascript("window.__nymPick&&window.__nymPick.close()", null) }
+            c.pickerActive -> { c.pickerActive = false; c.current?.webView?.evalJs("window.__nymPick&&window.__nymPick.close()", null) }
             c.reader != null -> c.reader = null
             editing -> editing = false
             showMenu -> showMenu = false

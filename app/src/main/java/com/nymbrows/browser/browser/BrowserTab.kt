@@ -43,6 +43,17 @@ data class MediaMeta(val size: Long = -1, val mime: String? = null, val done: Bo
  */
 @SuppressLint("ViewConstructor")
 class NymWebView(context: Context) : WebView(context) {
+    /** v1.5.3: set by [destroy]; nothing may call into this WebView afterwards (see evalJs). */
+    @Volatile var destroyed = false
+        private set
+
+    override fun destroy() {
+        if (destroyed) return
+        destroyed = true
+        onScroll = null; onScrollActivity = null; onPullRefresh = null; onTranslateSelection = null
+        super.destroy()
+    }
+
     var onScroll: ((dy: Int, y: Int) -> Unit)? = null
 
     /** Set only while "Pull to refresh" is on; called once when a top over-scroll pull is released. */
@@ -156,6 +167,8 @@ class BrowserTab(val id: Long, val incognito: Boolean, var parentId: Long? = nul
     var mediaBarClosedFor by mutableStateOf<String?>(null)
     /** Document-start scripts registered on this tab's WebView. */
     val scriptHandlers = ArrayList<androidx.webkit.ScriptHandler>(3)
+    /** Renderer priority last set on this tab's WebView (-1 = not set yet). */
+    var rendererPriority = -1
     /** For a window opened from a link: (link's site, opener's site); its first page must match one. */
     var popupGuard: Pair<String?, String?>? = null
     /** Called for each newly detected media item (used to probe its size). */

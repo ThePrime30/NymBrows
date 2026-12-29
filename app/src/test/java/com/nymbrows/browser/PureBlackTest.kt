@@ -42,9 +42,12 @@ class PureBlackTest {
     }
 
     @Test fun boundaryAndNonGreysAreKept() {
-        assertTrue(PureBlack.blackensSurface(hex("#303030")))      // every channel exactly 0x30
-        assertFalse(PureBlack.blackensSurface(hex("#313131")))     // above 0x30
-        assertFalse(PureBlack.blackensSurface(hex("#303134")))     // Google search box: blue channel 0x34
+        assertTrue(PureBlack.blackensSurface(hex("#303030")))
+        assertTrue(PureBlack.blackensSurface(hex("#303134")))      // Google search box: blue channel 0x34
+        assertTrue(PureBlack.blackensSurface(hex("#363636")))      // every channel exactly 0x36
+        assertFalse(PureBlack.blackensSurface(hex("#373737")))     // above 0x36
+        assertFalse(PureBlack.blackensSurface(hex("#36363a")))     // one channel above 0x36
+        assertFalse(PureBlack.blackensSurface(hex("#361e1e")))     // within the limit but not neutral (spread 0x18)
         assertFalse(PureBlack.blackensSurface(hex("#1a237e")))     // dark blue
         assertFalse(PureBlack.blackensSurface(hex("#300a0a")))     // dark red, not neutral
         assertFalse(PureBlack.blackensSurface(hex("#0a280a")))     // dark green, not neutral
@@ -83,7 +86,7 @@ class PureBlackTest {
 
     @Test fun scriptsCarryTheSameRules() {
         val on = Scripts14.PURE_BLACK_ON
-        assertTrue(on.contains("PB_MAX=48,PB_SPREAD=20"))
+        assertTrue(on.contains("PB_MAX=54,PB_SPREAD=20"))
         assertTrue(on.contains("MutationObserver"))
         assertTrue(on.contains("requestAnimationFrame"))
         assertFalse("no unresolved template", on.contains("\${"))

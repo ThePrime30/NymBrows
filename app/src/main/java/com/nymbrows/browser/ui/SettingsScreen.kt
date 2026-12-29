@@ -357,6 +357,15 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
                 ClickRow("Share crash log", "Error details for the developer (no browsing data)") {
                     c.activity.shareCrashLog(com.nymbrows.browser.core.CrashLog.shareText())
                 }
+                var compat by remember { mutableStateOf(com.nymbrows.browser.core.WebCompat.enabled) }
+                SwitchRow("WebView compatibility mode",
+                    (if (compat) "On" + com.nymbrows.browser.core.WebCompat.reason.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty() +
+                        ". Uses only basic WebView features. Turns off by itself after a WebView update"
+                    else "Off. Turns on by itself if the WebView crashes NymBrows") +
+                        " · " + com.nymbrows.browser.core.CrashLog.webViewVersion(), compat) {
+                    compat = it; com.nymbrows.browser.core.WebCompat.set(updCtx, it)
+                    android.widget.Toast.makeText(updCtx, "Restart NymBrows to apply", android.widget.Toast.LENGTH_SHORT).show()
+                }
                 Spacer(Modifier.height(8.dp))
                 Text("What's new in 1.5.1", fontWeight = FontWeight.Medium, fontSize = 13.sp)
                 Text("Built-in update checker (Settings › About) with signature-verified installs · now open source under GPL-3.0.",

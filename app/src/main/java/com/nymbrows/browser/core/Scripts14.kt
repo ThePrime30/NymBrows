@@ -13,7 +13,7 @@ object Scripts14 {
      * are inverted back).
      *
      * v1.5.3 fixes, blacken pass: every element whose computed background is a near-black grey (all
-     * channels <= 0x30, roughly neutral, see [PureBlack]) becomes #000, including gradients made only of
+     * channels <= 0x36, roughly neutral, see [PureBlack]) becomes #000, including gradients made only of
      * such greys; borders and 1-3 px separators in that range become #1a1a1a; very dark text on a
      * black surface is lifted to a readable grey, other text is never changed. On an inverted page the
      * same rules run on the inverted colours (near-white greys become white, which shows as black).
