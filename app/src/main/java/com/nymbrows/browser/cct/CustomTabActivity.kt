@@ -215,11 +215,11 @@ class CustomTabActivity : ComponentActivity() {
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         s.allowFileAccess = false
         s.textZoom = app.settings.textZoom
-        runCatching {
+        if (!com.nymbrows.browser.core.SafeMode.session) runCatching {
             if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.SAFE_BROWSING_ENABLE))
                 androidx.webkit.WebSettingsCompat.setSafeBrowsingEnabled(s, true)
         }
-        UserAgents.apply(this, s, false)
+        UserAgents.applyFor(this, s, null, false)
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         wv.webViewClient = Client()

@@ -87,11 +87,14 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
     val stripTarget = if (pageTop != null) Color(pageTop) else cs.background
     // Read only in the draw phase (drawBehind), so the colour animation never recomposes or re-lays out the page.
     val strip = animateColorAsState(stripTarget, tween(220), label = "strip")
+    // Same colours as before; the window is only told when a value really changes (not on every recomposition).
+    val lightStatus = if (onPage && pageTop != null) luminance(pageTop) > 0.55f else !darkUi
+    val lightNav = if (onPage && pageBottom != null) luminance(pageBottom) > 0.55f else !darkUi
     SideEffect {
         val w = c.activity.window
         androidx.core.view.WindowCompat.getInsetsController(w, w.decorView).apply {
-            isAppearanceLightStatusBars = if (onPage && pageTop != null) luminance(pageTop) > 0.55f else !darkUi
-            isAppearanceLightNavigationBars = if (onPage && pageBottom != null) luminance(pageBottom) > 0.55f else !darkUi
+            if (isAppearanceLightStatusBars != lightStatus) isAppearanceLightStatusBars = lightStatus
+            if (isAppearanceLightNavigationBars != lightNav) isAppearanceLightNavigationBars = lightNav
         }
     }
 

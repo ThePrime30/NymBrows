@@ -22,6 +22,8 @@ class NymApp : Application() {
         super.onCreate()
         // v1.5.5: crash log first, so even a crash while starting up is recorded.
         com.nymbrows.browser.core.CrashLog.install(this)
+        // Crash-loop safe start: decided from the last process exit, before any tab or WebView exists.
+        runCatching { com.nymbrows.browser.core.SafeMode.init(this) }.onFailure { com.nymbrows.browser.core.CrashLog.caught("SafeMode.init", it) }
         // v1.5.3: WebView compatibility mode, decided from the last process exit (before any WebView exists).
         runCatching { com.nymbrows.browser.core.WebCompat.init(this) }.onFailure { com.nymbrows.browser.core.CrashLog.caught("WebCompat.init", it) }
         settings = Settings(this)

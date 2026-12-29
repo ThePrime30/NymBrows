@@ -28,6 +28,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.nymbrows.browser.browser.BrowserController
 import com.nymbrows.browser.ui.BrowserApp
 import com.nymbrows.browser.ui.NymTheme
+import com.nymbrows.browser.core.Breadcrumbs as Crumb
 
 class MainActivity : androidx.fragment.app.FragmentActivity() {
     lateinit var controller: BrowserController
@@ -55,20 +56,23 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        Crumb.add("MainActivity.onCreate saved=${savedInstanceState != null}")
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         controller = BrowserController(this)
         val launchUrl = urlFromIntent(intent)
-        // v1.5.5 safe start: after a crash soon after launch, restored tabs stay unloaded (they load when
-        // opened) and NymBrows opens on a new tab, so a page that crashes can't stop the app from starting.
-        val safe = com.nymbrows.browser.core.CrashLog.safeStart()
-        val restored = com.nymbrows.browser.core.CrashLog.guard("restoreSession", false) { controller.restoreSession(select = !safe) }
+        // Crash-loop safe start: after a native crash (or a renderer exit that took the app down) soon after
+        // launch, NymBrows opens on a blank new tab and leaves the previous tabs unloaded and unrestored
+        // ("Restore tabs" in the notice brings them back), so a page that crashes can't stop the app from starting.
+        val safe = com.nymbrows.browser.core.SafeMode.session
+        val restored = !safe && com.nymbrows.browser.core.CrashLog.guard("restoreSession", false) { controller.restoreSession(select = true) }
+        Crumb.add("tabs: safe=$safe restored=$restored count=${controller.tabs.size}")
         when {
             launchUrl != null -> controller.newTab(launchUrl).openedByApp = fromApp(intent)
             !restored || safe -> controller.newTab()
         }
         val app = NymApp.get(this)
         handleSpecialIntent(intent)
-        applyStatusBarMode()
+        applyStatusBarMode(force = true)
         setContent {
             NymTheme(app.settings) {
                 BrowserApp(controller, app)
@@ -77,7 +81,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
         if (savedInstanceState == null) com.nymbrows.browser.updater.AppUpdater.onLaunch(this)
         if (savedInstanceState == null) offerCrashLog()
-        // Running for a minute counts as a healthy start (ends safe mode).
+        watchLayout()
+        // Staying up 30 s counts as a clean start (two of them end safe mode); a minute clears the Java crash counter.
+        window.decorView.postDelayed({ com.nymbrows.browser.core.SafeMode.markCleanStart() }, com.nymbrows.browser.core.SafeMode.CLEAN_AFTER_MS)
         window.decorView.postDelayed({ com.nymbrows.browser.core.CrashLog.markHealthy(); com.nymbrows.browser.core.WebCompat.markHealthy(this) }, 60_000)
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             // Download progress notifications; ask once on first launch.
@@ -89,26 +95,88 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    /** v1.5.5: after a crash, offer to share the crash log (nothing is sent unless the user shares it). */
+    /**
+     * After a crash, offer to share the crash log (nothing is sent unless the user shares it). In a
+     * crash-safe session the same dialog says so and offers "Restore tabs".
+     */
     private fun offerCrashLog() {
-        val report = com.nymbrows.browser.core.CrashLog.pendingReport() ?: return
+        val report = com.nymbrows.browser.core.CrashLog.pendingReport()
+        val safe = com.nymbrows.browser.core.SafeMode.session
+        val canRestore = safe && com.nymbrows.browser.core.SafeMode.hasBackup()
+        if (report == null && !safe) return
         runCatching {
-            android.app.AlertDialog.Builder(this)
-                .setTitle("NymBrows closed unexpectedly")
-                .setMessage("A crash log was saved on this phone. Share it with the developer (for example in the Telegram group) so the problem can be fixed. It contains the error details, app and Android versions, and no browsing data.")
-                .setPositiveButton("Share crash log") { _, _ -> shareCrashLog(com.nymbrows.browser.core.CrashLog.shareText()); com.nymbrows.browser.core.CrashLog.clearReport() }
-                .setNegativeButton("Dismiss") { _, _ -> com.nymbrows.browser.core.CrashLog.clearReport() }
+            val msg = StringBuilder()
+            if (report != null) msg.append("A crash log was saved on this phone. Share it with the developer (for example in the Telegram group) so the problem can be fixed. It contains the error details, app and Android versions, and no browsing data.")
+            if (safe) {
+                if (msg.isNotEmpty()) msg.append("\n\n")
+                msg.append("Safe start: NymBrows closed soon after starting last time, so it opened a new tab instead of your tabs. The refresh rate is set to Auto for this session.")
+                if (canRestore) msg.append(" Tap Restore tabs to bring your tabs back (they load when you open them).")
+            }
+            val b = android.app.AlertDialog.Builder(this)
+                .setTitle(if (report != null) "NymBrows closed unexpectedly" else "Safe start")
+                .setMessage(msg.toString())
                 .setCancelable(false)
-                .show()
+            if (report != null) {
+                b.setPositiveButton("Share crash log") { _, _ -> shareCrashLog(com.nymbrows.browser.core.CrashLog.shareText()); com.nymbrows.browser.core.CrashLog.clearReport() }
+                b.setNegativeButton("Dismiss") { _, _ -> com.nymbrows.browser.core.CrashLog.clearReport() }
+                if (canRestore) b.setNeutralButton("Restore tabs") { _, _ -> com.nymbrows.browser.core.CrashLog.clearReport(); controller.restoreKeptTabs() }
+            } else {
+                if (canRestore) b.setPositiveButton("Restore tabs") { _, _ -> controller.restoreKeptTabs() }
+                b.setNegativeButton("OK", null)
+            }
+            b.show()
         }.onFailure { com.nymbrows.browser.core.CrashLog.caught("offerCrashLog", it) }
-        if (report.isEmpty()) com.nymbrows.browser.core.CrashLog.clearReport()
+        if (report != null && report.isEmpty()) com.nymbrows.browser.core.CrashLog.clearReport()
     }
 
+    /** Shares the crash log as a .txt file (FileProvider) with a short summary as the message text. */
     fun shareCrashLog(text: String) {
+        val log = com.nymbrows.browser.core.CrashLog.compact(text, com.nymbrows.browser.core.CrashLog.MAX_SHARE)
+        val summary = "NymBrows crash log (${BuildConfig.VERSION_NAME}, ${BuildConfig.VERSION_CODE}) attached as a text file."
+        val uri = runCatching {
+            val dir = java.io.File(filesDir, "crash").apply { mkdirs() }
+            val f = java.io.File(dir, "nymbrows-crash-log.txt")
+            f.writeText(log)
+            androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", f)
+        }.onFailure { com.nymbrows.browser.core.CrashLog.caught("shareCrashLog file", it) }.getOrNull()
         val send = Intent(Intent.ACTION_SEND).setType("text/plain")
             .putExtra(Intent.EXTRA_SUBJECT, "NymBrows crash log")
-            .putExtra(Intent.EXTRA_TEXT, text.take(90_000))
-        runCatching { startActivity(Intent.createChooser(send, "Share crash log")) }
+        if (uri != null) {
+            send.putExtra(Intent.EXTRA_STREAM, uri).putExtra(Intent.EXTRA_TEXT, summary)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            send.clipData = android.content.ClipData.newRawUri("nymbrows-crash-log.txt", uri)
+        } else send.putExtra(Intent.EXTRA_TEXT, log) // no file could be written: the (compact) text itself
+        runCatching { startActivity(Intent.createChooser(send, "Share crash log").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+            .onFailure { com.nymbrows.browser.core.CrashLog.caught("shareCrashLog", it) }
+    }
+
+    /**
+     * Records window size and system-bar inset changes as breadcrumbs (read-only: it never changes the
+     * layout). Many changes in a short time are noted once as a possible layout loop.
+     */
+    private fun watchLayout() {
+        val v = window.decorView
+        var last = ""
+        val times = ArrayDeque<Long>()
+        var warned = false
+        v.viewTreeObserver.addOnGlobalLayoutListener {
+            runCatching {
+                val ins = androidx.core.view.ViewCompat.getRootWindowInsets(v)
+                val sb = ins?.getInsets(WindowInsetsCompat.Type.statusBars())?.top ?: -1
+                val nb = ins?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: -1
+                val ime = ins?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: -1
+                val sVis = ins?.isVisible(WindowInsetsCompat.Type.statusBars())
+                val key = "${v.width}x${v.height} status=$sb${if (sVis == false) "(hidden)" else ""} nav=$nb ime=$ime"
+                if (key != last) {
+                    last = key
+                    Crumb.add("layout $key")
+                    val now = android.os.SystemClock.uptimeMillis()
+                    times.addLast(now)
+                    while (times.isNotEmpty() && now - times.first() > 3000) times.removeFirst()
+                    if (times.size >= 8 && !warned) { warned = true; Crumb.add("layout changed ${times.size} times in 3 s (possible loop)") }
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -124,6 +192,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        Crumb.add("MainActivity.onStart")
         if (::controller.isInitialized) controller.onStartApp()
     }
 
@@ -134,6 +203,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        Crumb.add("MainActivity.onStop")
         if (!isChangingConfigurations && !inPip) controller.onStopApp()
         // Data Vault locks again whenever NymBrows leaves the screen.
         if (!isChangingConfigurations) com.nymbrows.browser.core.Vault.lock()
@@ -184,20 +254,21 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     fun setFullscreen(on: Boolean) {
+        Crumb.add("setFullscreen $on")
         val c = WindowCompat.getInsetsController(window, window.decorView)
         if (on) {
             c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             c.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             c.show(WindowInsetsCompat.Type.systemBars())
-            applyStatusBarMode()
+            applyStatusBarMode(force = true)
         }
     }
 
     private var defaultCutoutMode: Int? = null
 
     /** Applies the "Hide status bar (fullscreen)" setting. The navigation bar is left untouched. */
-    fun applyStatusBarMode() {
+    fun applyStatusBarMode(force: Boolean = false) {
         if (::controller.isInitialized && controller.customView != null) return // fullscreen video owns the bars
         val hide = NymApp.get(this).settings.hideStatusBar
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -212,14 +283,24 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             }
         }
         val c = WindowCompat.getInsetsController(window, window.decorView)
+        // Only when the status bar is not already in the wanted state: a repeated hide / show on every
+        // resume and focus change could start an insets (and page resize) loop on some OEM builds.
+        val visible = androidx.core.view.ViewCompat.getRootWindowInsets(window.decorView)?.isVisible(WindowInsetsCompat.Type.statusBars())
         if (hide) {
-            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            c.hide(WindowInsetsCompat.Type.statusBars())
-        } else c.show(WindowInsetsCompat.Type.statusBars())
+            if (c.systemBarsBehavior != WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE)
+                c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (force || visible == true || (visible == null && lastStatusHidden != true)) { c.hide(WindowInsetsCompat.Type.statusBars()); Crumb.add("status bar hide") }
+        } else if (force || visible == false || (visible == null && lastStatusHidden != false)) { c.show(WindowInsetsCompat.Type.statusBars()); Crumb.add("status bar show") }
+        lastStatusHidden = hide
     }
+
+    /** The status bar state this activity asked for last (null = not yet). */
+    private var lastStatusHidden: Boolean? = null
+    private var focusPosted = false
 
     override fun onResume() {
         super.onResume()
+        Crumb.add("MainActivity.onResume")
         applyStatusBarMode()
         applyRefreshRate()
         com.nymbrows.browser.updater.AppUpdater.onResume(this)
@@ -227,7 +308,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && NymApp.get(this).settings.hideStatusBar) applyStatusBarMode()
+        Crumb.add("window focus $hasFocus")
+        // Debounced: focus can flicker while dialogs / the keyboard come and go.
+        if (hasFocus && NymApp.get(this).settings.hideStatusBar && !focusPosted) {
+            focusPosted = true
+            window.decorView.postDelayed({ focusPosted = false; if (hasWindowFocus()) applyStatusBarMode() }, 250)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        Crumb.add("configuration: orientation=${newConfig.orientation} ${newConfig.screenWidthDp}x${newConfig.screenHeightDp}dp")
     }
 
     private fun fromApp(i: Intent?): Boolean = runCatching { i?.getBooleanExtra(EXTRA_FROM_APP, false) == true }.getOrDefault(false)
@@ -243,7 +334,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
      */
     fun setOrientationGuarded(o: Int): Boolean = com.nymbrows.browser.core.CrashLog.guard("setOrientation", false) {
         if (isFinishing || isDestroyed) return@guard false
-        runCatching { if (requestedOrientation != o) requestedOrientation = o; true }
+        runCatching { if (requestedOrientation != o) { Crumb.add("requestedOrientation $o"); requestedOrientation = o }; true }
             .getOrElse { com.nymbrows.browser.core.CrashLog.caught("setOrientation", it); false }
     }
 
@@ -282,10 +373,12 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onPause() {
         super.onPause()
+        Crumb.add("MainActivity.onPause")
         controller.onPause()
     }
 
     override fun onDestroy() {
+        Crumb.add("MainActivity.onDestroy")
         if (::controller.isInitialized) controller.onDestroy()
         super.onDestroy()
     }

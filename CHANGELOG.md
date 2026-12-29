@@ -2,8 +2,29 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
-## [1.5.3] - 2026-12-29 (versionCode 12) - WebView compatibility
+## [1.5.3] - 2026-12-29 (versionCode 13; replaces versionCode 12) - WebView compatibility
 ### Fixed
+- Startup crash loop (screen jumping, then the app closing within seconds of start, every start, on HyperOS /
+  Android 16): the refresh rate is now asked for once per window and only when the choice changes (it was
+  re-applied on every resume, and on screens that list several modes at the same rate it could pick a different
+  twin mode than the current one); the status bar is hidden or shown only when it is not already in that state,
+  and the re-hide after a focus change is debounced; the system bar icon colours are only updated when they
+  change; the bottom spacer for the floating bar is added or removed at most 3 times per page and its height is
+  only written when it changes. Safe Browsing is enabled once per WebView, before its first page, instead of on
+  every settings change. "Max available" stays the default refresh rate.
+- Crash-loop safe start: after a native crash (or a WebView renderer exit that took the app down) within 30 s of
+  start, the next start opens a new tab instead of your tabs, uses the system refresh rate for that session,
+  skips the incognito profile and Safe Browsing setup, and says so with a short notice that offers "Restore tabs"
+  (they come back unloaded). Your tabs stay saved meanwhile. Two clean starts end safe mode.
+- YouTube "Something went wrong" a few minutes into a video: nothing on a YouTube page is intercepted or blocked
+  any more (ad, stats and ad-break requests the player waits for were answered with an empty response), requests
+  to YouTube and Google video hosts are never blocked on any site, the YouTube ad scriptlet is gone (it rewrote the
+  player's data and sped up its ads), the fingerprint shield and video ad skip never run on YouTube, and the
+  "never resume a video I paused" guard only acts on a pause that follows a real tap or key (a scroll no longer
+  counts) and never on YouTube's own pauses. Without Client Hints support (WebView compatibility mode) pages get the
+  engine's own user agent, so the user agent and Sec-CH-UA always name the same browser and version; X-Requested-With
+  is sent to no site in every mode. YouTube's "Open app" prompts stay hidden; YouTube is still only played by its own
+  page player.
 - WebView 160 compatibility: the app could close right after a page loaded with the newest Android System
   WebView (160.x). The user agent and its Client Hints (user-agent metadata) are no longer re-applied on every
   navigation, only when the UA profile changes. Plus 7 more fixes from the audit: the incognito WebView profile
@@ -24,6 +45,13 @@ All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `
   one clearly on screen. When two videos are equally visible, or a stream can't be matched to the video for sure,
   NymBrows says it couldn't detect the video instead of guessing.
 ### Added
+- Readable native crash log: Android's tombstone is decoded (signal, fault address, abort message, causes, the
+  crashing thread's full backtrace with offsets, libraries and build IDs, Chromium's last log lines, and the
+  other threads' names) instead of raw bytes, kept below 15 KB, and shared as a .txt file attachment.
+- Breadcrumbs: the last 60 app steps with millisecond timestamps (activity lifecycle, tab restore, WebView
+  create / load / page start / finish, script injections, refresh-rate applies, status bar changes, orientation,
+  window size and inset changes, renderer exits) are kept in a small memory-mapped file that survives a native
+  crash, and are part of the crash log.
 - Automatic WebView compatibility mode (Settings › About): turns on by itself after a native crash, a crash
   within 60 s of start or a WebView renderer exit, and uses only basic WebView features (no profiles, no
   document-start scripts, no renderer priority, no Client Hints overrides). It turns off by itself after a

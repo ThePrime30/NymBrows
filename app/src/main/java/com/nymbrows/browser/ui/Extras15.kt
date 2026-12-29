@@ -241,7 +241,7 @@ fun DisplaySettings(c: BrowserController, s: Settings) {
     rates.forEach { r -> RateRow("$r Hz", null, cur.toFloatOrNull()?.roundToInt() == r && rates.contains(cur.toFloatOrNull()?.roundToInt())) { apply(r.toString()) } }
     val customVal = cur.toFloatOrNull()?.roundToInt()?.takeIf { it !in rates }
     RateRow("Custom…", customVal?.let { v ->
-        val snapped = DisplayRate.nearest(c.activity, v.toFloat())?.refreshRate?.roundToInt()
+        val snapped = DisplayRate.nearest(c.activity, v.toFloat())?.rate?.roundToInt()
         "$v Hz requested · runs at $snapped Hz"
     } ?: "Type a rate; it snaps to the nearest mode", customVal != null) { custom = true }
     Text("Supported by this screen: ${rates.joinToString(" · ") { "$it Hz" }.ifBlank { "unknown" }}. The screen can only run modes it supports; some phones also cap apps below their top rate (battery saver, OEM limits).",
@@ -252,7 +252,7 @@ fun DisplaySettings(c: BrowserController, s: Settings) {
     if (custom) {
         var text by remember { mutableStateOf(customVal?.toString() ?: "") }
         val v = text.toFloatOrNull()
-        val snapped = v?.let { DisplayRate.nearest(c.activity, it)?.refreshRate?.roundToInt() }
+        val snapped = v?.let { DisplayRate.nearest(c.activity, it)?.rate?.roundToInt() }
         AlertDialog(
             onDismissRequest = { custom = false },
             title = { Text("Custom refresh rate") },

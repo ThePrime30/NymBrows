@@ -31,7 +31,7 @@ android {
         applicationId = "com.nymbrows.browser"
         minSdk = 23
         targetSdk = 35
-        versionCode = 12
+        versionCode = 13
         versionName = "1.5.3"
         vectorDrawables { useSupportLibrary = true }
         resourceConfigurations += listOf("en")

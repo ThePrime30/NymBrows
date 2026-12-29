@@ -186,13 +186,19 @@ object Scripts14 {
                 for(var a=e,n=0;a&&a!==d.body&&a!==d.documentElement&&n<12;a=a.parentElement,n++){var p=getComputedStyle(a).position;
                   if(p==='fixed'||p==='sticky'){var r=a.getBoundingClientRect();if(r.bottom>=h-6&&r.height>18&&r.height<h*0.5)return true;}}}}
             return false;}
-          var fb=fixedBottom();var s=d.getElementById('__nym_spacer');
+          // Loop guard (1.5.3, versionCode 13): per page address the spacer is added / removed at most 3 times,
+          // its height is written only when it changes, and the bridge hears only real changes.
+          var st=window.__nymSp||(window.__nymSp={fb:null,flips:0,href:''});
+          if(st.href!==location.href){st.href=location.href;st.flips=0;}
+          var fb=fixedBottom();
+          if(st.fb!==null&&fb!==st.fb){if(st.flips>=3)fb=st.fb;else st.flips++;}
+          var s=d.getElementById('__nym_spacer');
           if(fb){if(s)s.remove();}
           else{if(!s){s=d.createElement('div');s.id='__nym_spacer';s.setAttribute('aria-hidden','true');
               s.style.cssText='display:block!important;clear:both;width:1px;pointer-events:none;visibility:hidden;margin:0;padding:0;border:0;flex:none;position:static;';
               d.body.appendChild(s);}
-            var sc=(window.visualViewport&&visualViewport.scale)||1;s.style.height=Math.round(H/Math.max(0.25,Math.min(1,sc)))+'px';}
-          NymBridge.onFixedBottom(fb);
+            var sc=(window.visualViewport&&visualViewport.scale)||1;var hh=Math.round(H/Math.max(0.25,Math.min(1,sc)))+'px';if(s.style.height!==hh)s.style.height=hh;}
+          if(st.fb!==fb){st.fb=fb;NymBridge.onFixedBottom(fb);}
         }catch(e){}})($dp);
     """.trimIndent()
 

@@ -29,6 +29,9 @@ object CrashLog {
     @Volatile private var startedAt = 0L
     @Volatile private var webView: String = "?"
     private const val MAX_TRACE = 64 * 1024
+    private const val MAX_TOMBSTONE = 8 * 1024 * 1024
+    /** The shared crash log stays below this size (bytes). */
+    const val MAX_SHARE = 15_000
 
     /** What the previous process exit looked like (API 30+ only; null when unknown or already handled). */
     data class LastExit(val reason: Int, val reasonName: String, val description: String, val timestamp: Long,
@@ -43,6 +46,8 @@ object CrashLog {
     fun install(ctx: Context) {
         val d = File(ctx.filesDir, "crash").apply { mkdirs() }
         dir = d
+        // Breadcrumbs first: it keeps the previous run's ring (read before this run starts a new one).
+        Breadcrumbs.install(d)
         startedAt = System.currentTimeMillis()
         version = runCatching {
             @Suppress("DEPRECATION")
@@ -127,15 +132,28 @@ object CrashLog {
         text.append("WebView now ").append(webView).append('\n')
         if (crash) runCatching {
             newest.traceInputStream?.use { ins ->
+                // A tombstone protobuf is read whole (up to 8 MB) and decoded; an ANR text trace is capped.
+                val cap = if (native) MAX_TOMBSTONE else MAX_TRACE
                 val buf = java.io.ByteArrayOutputStream()
-                val chunk = ByteArray(8192)
-                while (buf.size() < MAX_TRACE) {
-                    val n = ins.read(chunk, 0, minOf(chunk.size, MAX_TRACE - buf.size())); if (n <= 0) break
+                val chunk = ByteArray(16384)
+                while (buf.size() < cap) {
+                    val n = ins.read(chunk, 0, minOf(chunk.size, cap - buf.size())); if (n <= 0) break
                     buf.write(chunk, 0, n)
                 }
-                text.append("\n--- Trace (").append(buf.size()).append(" bytes, capped at 64 KB) ---\n").append(traceText(buf.toByteArray()))
+                val bytes = buf.toByteArray()
+                val decoded = if (native) Tombstone.parse(bytes) else null
+                if (decoded != null) {
+                    if (uptime == null && decoded.processUptime > 0) {
+                        text.append("Process uptime ").append(decoded.processUptime).append(" s\n")
+                        lastExit = lastExit?.copy(uptimeMs = decoded.processUptime * 1000L)
+                    }
+                    text.append("\n--- Native crash (tombstone, ").append(bytes.size).append(" bytes decoded) ---\n").append(Tombstone.format(decoded, 7_000))
+                } else text.append("\n--- Trace (").append(bytes.size).append(" bytes) ---\n").append(traceText(bytes.copyOf(minOf(bytes.size, MAX_TRACE))).take(6_000))
             } ?: text.append("(no trace available)\n")
         }
+        val crumbs = Breadcrumbs.previous
+        val javaReport = File(d, "last_crash.txt").exists() && r == android.app.ApplicationExitInfo.REASON_CRASH
+        if (crumbs.isNotEmpty() && !javaReport) text.append("\n--- Breadcrumbs before the exit (oldest first) ---\n").append(crumbsText(crumbs))
         val f = File(d, "last_crash.txt")
         // A Java crash already wrote its own report: add the exit info under it. Otherwise this is the report.
         if (f.exists() && r == android.app.ApplicationExitInfo.REASON_CRASH) f.appendText(text.toString())
@@ -170,7 +188,8 @@ object CrashLog {
 
     private fun writeCrash(t: Thread, e: Throwable) {
         val d = dir ?: return
-        val text = header("Thread ${t.name}") + "\n" + stack(e) + recentCaught(d)
+        Breadcrumbs.add("Java crash on ${t.name}: ${e.javaClass.simpleName}")
+        val text = header("Thread ${t.name}") + "\n" + stack(e).take(6_000) + "\n--- Breadcrumbs (oldest first) ---\n" + crumbsText(Breadcrumbs.current()) + recentCaught(d)
         File(d, "last_crash.txt").writeText(text)
         // Crash-loop bookkeeping: a crash soon after start counts towards safe mode.
         if (System.currentTimeMillis() - startedAt < 60_000) File(d, "early").writeText((readInt(File(d, "early")) + 1).toString())
@@ -181,7 +200,7 @@ object CrashLog {
     private fun recentCaught(d: File): String {
         val f = File(d, "caught.txt"); if (!f.exists()) return ""
         val s = runCatching { f.readText() }.getOrDefault("")
-        return "\n--- Earlier handled errors ---\n" + s.takeLast(12_000)
+        return "\n--- Earlier handled errors ---\n" + s.takeLast(3_000)
     }
 
     /** Records an exception a guard caught (the app keeps running). */
@@ -212,12 +231,26 @@ object CrashLog {
 
     fun clearReport() { dir?.let { File(it, "last_crash.txt").delete() } }
 
-    /** Full text to share: the crash plus recent handled errors. */
+    /** Breadcrumb lines, each shortened so 60 of them stay compact. */
+    fun crumbsText(lines: List<String>): String = lines.takeLast(Breadcrumbs.SLOTS).joinToString("\n") { it.take(120) } + "\n"
+
+    /** Full text to share: the crash plus recent handled errors and breadcrumbs, below [MAX_SHARE] bytes. */
     fun shareText(): String {
         val d = dir ?: return ""
         val crash = pendingReport()
         val exits = runCatching { File(d, "exits.txt").takeIf { it.exists() }?.readText() }.getOrNull()
-        return (crash ?: header("No crash recorded")) + (if (crash == null) recentCaught(d) else "") +
-            (if (exits != null) "\n--- $exits" else "")
+        val body = if (crash != null) crash
+            else header("No crash recorded") + "\n--- Breadcrumbs of this run (oldest first) ---\n" + crumbsText(Breadcrumbs.current()) + recentCaught(d)
+        return compact(body + (if (exits != null) "\n--- $exits" else ""), MAX_SHARE)
+    }
+
+    /** Cuts [text] to at most [maxBytes] UTF-8 bytes (the end is dropped, the crash itself comes first). */
+    fun compact(text: String, maxBytes: Int): String {
+        val b = text.toByteArray(Charsets.UTF_8)
+        if (b.size <= maxBytes) return text
+        val note = "\n(cut to stay below ${maxBytes / 1000} KB)\n"
+        var s = String(b, 0, maxBytes - note.length - 8, Charsets.UTF_8)
+        if (s.isNotEmpty() && s.last() == '\uFFFD') s = s.dropLast(1)
+        return s + note
     }
 }

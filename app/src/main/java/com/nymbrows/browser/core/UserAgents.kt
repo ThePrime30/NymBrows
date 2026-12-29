@@ -69,9 +69,16 @@ object UserAgents {
     /** Chrome version from a WebView UA or package version ("131.0.6778.39"); null when absent. */
     fun chromeVersionIn(ua: String): String? = Regex("Chrome/([\\d.]+)").find(ua)?.groupValues?.get(1)
 
-    /** Pure policy (unit-tested): which UA profile a URL gets. */
-    fun profileFor(url: String?, desktop: Boolean): Profile = when {
+    /**
+     * Pure policy (unit-tested): which UA profile a URL gets. [clientHints] = this WebView can override its
+     * Client Hints (user-agent metadata). Without that (WebView compatibility mode or an old WebView) the
+     * Chrome UA would travel with the engine's own "Android WebView" Sec-CH-UA brands, a mismatch that makes
+     * YouTube stop playback, so pages then get the engine's native UA (both agree); only Google sign-in
+     * keeps the Chrome UA (Google refuses embedded-browser sign-in).
+     */
+    fun profileFor(url: String?, desktop: Boolean, clientHints: Boolean = true): Profile = when {
         desktop -> Profile.DESKTOP
+        !clientHints && !AuthHosts.isGoogleSignIn(url) -> Profile.NATIVE
         // v1.5.3: every page gets a clean Chrome Mobile UA (no "; wv", no "Version/4.0") with matching Chrome
         // Client Hints and the WebView's real Chrome major version, so sites such as YouTube see a normal
         // browser instead of an in-app WebView (which got "Open app" prompts).
@@ -97,7 +104,7 @@ object UserAgents {
      * restarts a pending navigation so its request carries the new UA).
      */
     fun applyFor(ctx: Context, s: WebSettings, url: String?, desktop: Boolean): Boolean =
-        applyProfile(ctx, s, profileFor(url, desktop))
+        applyProfile(ctx, s, profileFor(url, desktop, WebCompat.feature(WebViewFeature.USER_AGENT_METADATA)))
 
     @android.annotation.SuppressLint("RequiresFeature") // guarded by isFeatureSupported checks
     fun applyProfile(ctx: Context, s: WebSettings, p: Profile): Boolean {
@@ -115,7 +122,8 @@ object UserAgents {
         if (changed) s.userAgentString = ua
         if (s !in requestedWithSet) runCatching {
             // Feature name as a literal: the constant is library-restricted in webkit 1.12.
-            if (WebCompat.feature("REQUESTED_WITH_HEADER_ALLOW_LIST"))
+            // A plain settings call, also in compatibility mode: X-Requested-With goes to no site.
+            if (WebCompat.basicFeature("REQUESTED_WITH_HEADER_ALLOW_LIST"))
                 WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, emptySet())
             requestedWithSet[s] = true
         }.onFailure { CrashLog.caught("setRequestedWithHeaderOriginAllowList", it) }

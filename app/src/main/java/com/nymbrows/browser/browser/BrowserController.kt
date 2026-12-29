@@ -89,6 +89,8 @@ import com.nymbrows.browser.core.OfferBuilder
 import com.nymbrows.browser.core.ResolvedStream
 import com.nymbrows.browser.core.Scripts153
 import com.nymbrows.browser.core.CrashLog
+import com.nymbrows.browser.core.Breadcrumbs as Crumb
+import com.nymbrows.browser.core.SafeMode
 import com.nymbrows.browser.core.StreamResolver
 import com.nymbrows.browser.core.VideoCandidate
 import com.nymbrows.browser.core.VideoPick
@@ -233,7 +235,7 @@ class BrowserController(val activity: MainActivity) {
     }
 
     /** Separate incognito profile (androidx.webkit MULTI_PROFILE); off in WebView compatibility mode. */
-    private val multiProfile: Boolean by lazy { WebCompat.feature(WebViewFeature.MULTI_PROFILE) }
+    private val multiProfile: Boolean by lazy { !SafeMode.session && WebCompat.feature(WebViewFeature.MULTI_PROFILE) }
     val incognitoIsolated: Boolean get() = multiProfile
 
     // ---------------------------------------------------------------- tabs
@@ -255,6 +257,7 @@ class BrowserController(val activity: MainActivity) {
     }
 
     fun select(id: Long) {
+        Crumb.add("select tab $id")
         current?.captureThumbnail()
         currentId = id
         val t = current ?: return
@@ -300,6 +303,7 @@ class BrowserController(val activity: MainActivity) {
         tab.scriptHandlers.clear()
         tab.rendererPriority = -1
         tab.webView?.let { wv ->
+            Crumb.add("WebView destroy tab ${tab.id}")
             runCatching { (wv.parent as? android.view.ViewGroup)?.removeView(wv) }
             if (!wv.destroyed) { runCatching { wv.stopLoading() }; wv.onScroll = null }
             runCatching { wv.destroy() }.onFailure { CrashLog.caught("WebView.destroy", it) }
@@ -326,7 +330,33 @@ class BrowserController(val activity: MainActivity) {
             val u = if (t.showHome) null else (t.url ?: t.pendingUrl)
             arr.put(JSONObject().put("url", u ?: "").put("title", t.title))
         }
-        settings.savedSession = JSONObject().put("tabs", arr).put("current", cur).toString()
+        // Crash-safe session: the tabs kept from the crashing session stay saved (first, unloaded at the next start).
+        val kept = if (SafeMode.session) SafeMode.backupTabs() else null
+        settings.savedSession = (if (kept != null) SafeMode.mergeSession(kept, arr, cur) else JSONObject().put("tabs", arr).put("current", cur)).toString()
+    }
+
+    /**
+     * Safe start's "Restore tabs": brings back the tabs of the session that crashed, unloaded (each loads
+     * when it is opened), after the current tab. The current tab stays selected.
+     */
+    fun restoreKeptTabs() {
+        val kept = SafeMode.backupTabs() ?: return
+        var n = 0
+        for (i in 0 until kept.length()) {
+            val t = kept.optJSONObject(i) ?: continue
+            val u = t.optString("url")
+            val tab = BrowserTab(nextId++, false)
+            tab.desktopMode = settings.desktopByDefault
+            if (u.isNotBlank()) {
+                tab.showHome = false; tab.url = u; tab.pendingUrl = u
+                tab.title = t.optString("title").ifBlank { UrlUtil.display(u) }
+            }
+            tabs.add(tab); n++
+        }
+        SafeMode.clearBackup()
+        Crumb.add("restoreKeptTabs n=$n")
+        saveSession()
+        show(if (n == 1) "1 tab restored" else "$n tabs restored")
     }
 
     fun restoreSession(select: Boolean = true): Boolean {
@@ -349,6 +379,7 @@ class BrowserController(val activity: MainActivity) {
                 }
                 tabs.add(tab); created.add(tab)
             }
+            Crumb.add("restoreSession tabs=${created.size} select=$select")
             if (select) select(created[o.optInt("current", 0).coerceIn(0, created.lastIndex)].id)
             true
         }.getOrDefault(false)
@@ -370,6 +401,7 @@ class BrowserController(val activity: MainActivity) {
         tab.url = url
         barsVisible = true
         applyUaFor(tab, url)
+        Crumb.add("loadUrl tab ${tab.id} ${UrlUtil.host(url) ?: url.take(40)}")
         wv.loadUrl(url, extraHeaders())
     }
 
@@ -410,6 +442,7 @@ class BrowserController(val activity: MainActivity) {
     @SuppressLint("SetJavaScriptEnabled")
     fun ensureWebView(tab: BrowserTab): NymWebView {
         tab.webView?.let { return it }
+        Crumb.add("WebView create tab ${tab.id} incognito=${tab.incognito} compat=${WebCompat.enabled} safe=${SafeMode.session}")
         val wv = NymWebView(webContext())
         // v1.5.3: setProfile must be the first call on a new WebView (before setBackgroundColor, settings,
         // clients…); any earlier call makes recent WebViews refuse it.
@@ -417,6 +450,7 @@ class BrowserController(val activity: MainActivity) {
             runCatching {
                 ProfileStore.getInstance().getOrCreateProfile(INCOGNITO_PROFILE)
                 WebViewCompat.setProfile(wv, INCOGNITO_PROFILE)
+                Crumb.add("setProfile $INCOGNITO_PROFILE tab ${tab.id}")
             }.onFailure { CrashLog.caught("setProfile", it) }
         }
         if (settings.pureBlackWeb) wv.setBackgroundColor(android.graphics.Color.BLACK)
@@ -424,6 +458,12 @@ class BrowserController(val activity: MainActivity) {
         wv.isFocusable = true; wv.isFocusableInTouchMode = true
         tab.webView = wv
         applySettings(tab)
+        // Safe Browsing once per WebView, before its first load (never re-sent on settings changes, and
+        // not at all in a crash-safe session), through androidx.webkit behind its feature check.
+        if (!SafeMode.session) runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE))
+                androidx.webkit.WebSettingsCompat.setSafeBrowsingEnabled(wv.settings, true)
+        }.onFailure { CrashLog.caught("setSafeBrowsingEnabled", it) }
         wv.webViewClient = Client(tab)
         wv.webChromeClient = Chrome(tab)
         wv.addJavascriptInterface(JsBridge(tab, this), "NymBridge")
@@ -500,10 +540,9 @@ class BrowserController(val activity: MainActivity) {
     /** Document-start scripts (androidx.webkit); off in WebView compatibility mode (evaluateJavascript fallback). */
     private val docStartSupported: Boolean by lazy { WebCompat.feature(WebViewFeature.DOCUMENT_START_SCRIPT) }
 
-    private fun ytShieldOn() = settings.shieldDisabledHosts.none { it == "youtube.com" || it.endsWith(".youtube.com") }
 
     /**
-     * (Re)registers the document-start scripts for a tab: DNT, the YouTube ad scriptlet and the
+     * (Re)registers the document-start scripts for a tab: DNT, the YouTube support scripts and the
      * pop-up / click-jacking guard. Called on WebView creation and whenever settings or shields change.
      */
     fun installScripts(tab: BrowserTab) {
@@ -520,6 +559,7 @@ class BrowserController(val activity: MainActivity) {
             runCatching { WebViewCompat.addDocumentStartJavaScript(wv, script, rules) }
                 .onSuccess { tab.scriptHandlers.add(it) }.onFailure { CrashLog.caught("addDocumentStartJavaScript", it) }
         }
+        Crumb.add("installScripts tab ${tab.id} (document start)")
         runCatching {
             // Every injected script is wrapped in a guard so it never runs on sign-in pages (Google, X, Facebook, Apple…).
             val g = AuthHosts::guard
@@ -527,8 +567,10 @@ class BrowserController(val activity: MainActivity) {
             add(g(Scripts153.VIDEO_WATCH), setOf("*"))
             // Pure black websites: blacken pass at document end (top frame; per-site exceptions skipped).
             if (settings.pureBlackWeb && settings.javaScript) add(g(Scripts14.pureBlackAtDocEnd(settings.pureBlackExceptions)), setOf("*"))
+            // Never on YouTube: a spoofed GPU / CPU / plugin list there disagrees with the real browser and
+            // YouTube's player checks can then stop playback.
             if (settings.fingerprintProtection)
-                add(g(Scripts14.fingerprint(settings.shieldDisabledHosts)), setOf("*"))
+                add(g(Scripts14.fingerprint(fingerprintOffHosts())), setOf("*"))
             add(Scripts.YOUTUBE_SUPPORT,
                 setOf("https://youtube.com", "https://*.youtube.com"))
             // Never resume a YouTube video the user paused (v1.5.3).
@@ -537,11 +579,9 @@ class BrowserController(val activity: MainActivity) {
             // Hide YouTube's "Open app" prompts (v1.5.3).
             add(Scripts153.YT_OPEN_APP_HIDE,
                 setOf("https://youtube.com", "https://*.youtube.com"))
-            if (settings.adBlock && settings.aggressiveBlocking) {
-                if (ytShieldOn()) add(Scripts.YOUTUBE_ADBLOCK,
-                    setOf("https://youtube.com", "https://*.youtube.com"))
-                add(g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*"))
-            }
+            // YouTube: no ad scriptlet any more (it rewrote the player's data and sped up / skipped its ads, and
+            // YouTube's player then failed mid-video). Only the "Open app" prompt is hidden there.
+            if (settings.adBlock && settings.aggressiveBlocking) add(g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*"))
             // Pre-roll video-ad skipping runs with plain ad blocking (v1.5.3 fixes); per-site off list inside.
             if (settings.adBlock) add(g(videoAdSkipScript()), setOf("*"))
         }
@@ -558,18 +598,21 @@ class BrowserController(val activity: MainActivity) {
         if (settings.doNotTrack) view.evalJs(Scripts.DNT, null)
         view.evalJs(Scripts153.VIDEO_WATCH, null)
         tab.pageHost?.let { h -> if (isYouTube(h)) { view.evalJs(Scripts.YOUTUBE_SUPPORT, null); view.evalJs(Scripts153.YT_PAUSE_GUARD, null); view.evalJs(Scripts153.YT_OPEN_APP_HIDE, null) } }
-        if (settings.fingerprintProtection) view.evalJs(Scripts14.fingerprint(settings.shieldDisabledHosts), null)
+        Crumb.add("inject fallback scripts on ${tab.pageHost}")
+        if (settings.fingerprintProtection && tab.pageHost?.let { isYouTube(it) } != true) view.evalJs(Scripts14.fingerprint(fingerprintOffHosts()), null)
         if (!tab.shieldOn || !settings.adBlock) return
         val host = tab.pageHost ?: return
         if (!isYouTube(host)) view.evalJs(videoAdSkipScript(), null)
         if (!settings.aggressiveBlocking) return
-        if (host == "youtube.com" || host.endsWith(".youtube.com")) view.evalJs(Scripts.YOUTUBE_ADBLOCK, null)
         view.evalJs(Scripts.antiPopup(settings.shieldDisabledHosts), null)
     }
 
-    /** Pre-roll ad skipper, switched off on sites in the shield panel's list (and where the shield is off). */
+    /** Hosts the fingerprint shield skips: the shield panel's list plus YouTube. */
+    private fun fingerprintOffHosts(): Collection<String> = settings.shieldDisabledHosts + YT_HOSTS
+
+    /** Pre-roll ad skipper, switched off on sites in the shield panel's list (and where the shield is off), never on YouTube. */
     private fun videoAdSkipScript(): String {
-        val off = org.json.JSONArray((settings.videoAdSkipOffHosts + settings.shieldDisabledHosts).toList())
+        val off = org.json.JSONArray((settings.videoAdSkipOffHosts + settings.shieldDisabledHosts + YT_HOSTS).toList())
         return "(function(OFF){var h=location.hostname,b=h.replace(/^www\\./,'');for(var i=0;i<OFF.length;i++){var o=OFF[i].replace(/^www\\./,'');" +
             "if(b===o||b.endsWith('.'+o))return;}" + Scripts153.VIDEO_AD_SKIP + "})(" + off + ");"
     }
@@ -622,11 +665,6 @@ class BrowserController(val activity: MainActivity) {
             s.cacheMode = WebSettings.LOAD_NO_CACHE
             @Suppress("DEPRECATION") s.saveFormData = false
         } else s.cacheMode = WebSettings.LOAD_DEFAULT
-        // Safe Browsing through androidx.webkit, behind its feature check (v1.5.3).
-        runCatching {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE))
-                androidx.webkit.WebSettingsCompat.setSafeBrowsingEnabled(s, true)
-        }.onFailure { CrashLog.caught("setSafeBrowsingEnabled", it) }
         applyCookies(tab)
     }
 
@@ -1338,14 +1376,13 @@ class BrowserController(val activity: MainActivity) {
         private fun shouldInterceptRequest0(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val url = request.url.toString()
             if (request.isForMainFrame || !url.startsWith("http")) return null
+            // YouTube's own page player: nothing on a YouTube page is intercepted or blocked (its player needs
+            // its ad, stats and tracking requests; blocking them ended playback mid-video with "Something went
+            // wrong"), and requests to YouTube / Google video hosts are never blocked on any page.
+            if (tab.pageHost?.let { isYouTube(it) } == true || YT_REQUEST_HOST.containsMatchIn(url)) return null
             // Trusted sites (sign-in, GitHub, captcha / bot-check providers): nothing is blocked on their pages,
             // and requests to them are never blocked anywhere.
             if (tab.shieldOn && !AuthHosts.isTrusted(tab.pageUrl) && !AuthHosts.isTrusted(url)) {
-                // YouTube serves its ads first-party, which host rules never block.
-                if (settings.adBlock && settings.aggressiveBlocking && tab.pageHost?.endsWith("youtube.com") == true && YT_AD_PATHS.containsMatchIn(url)) {
-                    main.post { tab.blockedAds++; tab.logBlock(url, false); settings.totalBlocked = settings.totalBlocked + 1 }
-                    return AdBlocker.emptyResponse()
-                }
                 // v1.5.3: pre-roll video-ad requests (VAST / VMAP tags, IMA ad requests, video ad servers); the IMA SDK
                 // loader itself stays, so players that need it get "no ad" and start the video.
                 if (settings.adBlock && tab.pageHost?.let { !isYouTube(it) && settings.isVideoAdSkipOn(it) } == true &&
@@ -1436,6 +1473,7 @@ class BrowserController(val activity: MainActivity) {
 
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) { if (view == null || url == null || view.isDestroyedSafe) return; CrashLog.guard("onPageStarted") { onPageStarted0(view, url, favicon) } }
         private fun onPageStarted0(view: WebView, url: String, favicon: Bitmap?) {
+            Crumb.add("onPageStarted tab ${tab.id} ${UrlUtil.host(url) ?: url.take(40)}")
             if (ExternalLinks.isExternalScheme(url)) {
                 view.stopLoading()
                 // No gesture information here: on YouTube an app link reaching onPageStarted is treated as automatic.
@@ -1475,6 +1513,7 @@ class BrowserController(val activity: MainActivity) {
 
         override fun onPageCommitVisible(view: WebView?, url: String?) { if (view == null || url == null || view.isDestroyedSafe) return; CrashLog.guard("onPageCommitVisible") { onPageCommitVisible0(view, url) } }
         private fun onPageCommitVisible0(view: WebView, url: String) {
+            Crumb.add("onPageCommitVisible tab ${tab.id}")
             injectPageScripts(view)
             injectLayoutScripts(view)
             if (settings.pureBlackWeb) applyPureBlack(view, tab)
@@ -1482,6 +1521,7 @@ class BrowserController(val activity: MainActivity) {
 
         override fun onPageFinished(view: WebView?, url: String?) { if (view == null || url == null || view.isDestroyedSafe) return; CrashLog.guard("onPageFinished") { onPageFinished0(view, url) } }
         private fun onPageFinished0(view: WebView, url: String) {
+            Crumb.add("onPageFinished tab ${tab.id} ${UrlUtil.host(url) ?: url.take(40)}")
             tab.loading = false
             tab.progress = 100
             tab.canGoBack = view.canGoBack(); tab.canGoForward = view.canGoForward()
@@ -1539,6 +1579,7 @@ class BrowserController(val activity: MainActivity) {
         private fun onRenderProcessGone0(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
             // Renderer crashed or was killed: rebuild this tab's WebView instead of crashing the app.
             // v1.5.5: never in a loop: a page whose renderer dies again within 20 s is not reloaded again.
+            Crumb.add("renderer gone tab ${tab.id} crashed=${if (android.os.Build.VERSION.SDK_INT >= 26) detail.didCrash() else "?"} host=${UrlUtil.host(tab.url)}")
             CrashLog.caught("Renderer gone (crashed=${if (android.os.Build.VERSION.SDK_INT >= 26) detail.didCrash() else "?"}) on ${UrlUtil.host(tab.url)}", RuntimeException("render process gone"))
             val url = tab.url
             val now = android.os.SystemClock.elapsedRealtime()
@@ -1579,6 +1620,7 @@ class BrowserController(val activity: MainActivity) {
     private fun injectPageScripts(view: WebView) {
         val tab = tabs.firstOrNull { it.webView === view } ?: return
         if (AuthHosts.isTrusted(view.url)) return
+        Crumb.add("inject page scripts (cosmetic/night/user css) tab ${tab.id}")
         if (tab.shieldOn && settings.adBlock && settings.cosmeticFilter && AdBlocker.loaded) {
             val host = UrlUtil.host(view.url) ?: tab.pageHost
             view.evalJs(Scripts.cosmetic(AdBlocker.cssFor(host)), null)
@@ -1597,6 +1639,7 @@ class BrowserController(val activity: MainActivity) {
     private fun injectLayoutScripts(view: WebView) {
         if (!settings.javaScript) return
         if (AuthHosts.isTrusted(view.url)) return
+        Crumb.add("inject PAGE_COLORS + spacer")
         view.evalJs(Scripts14.PAGE_COLORS, null)
         run {
             val navDp = (activity.window.decorView.rootWindowInsets?.let {
@@ -1619,6 +1662,7 @@ class BrowserController(val activity: MainActivity) {
                 if (!o.optBoolean("on", true)) continue
                 val m = o.optString("match").trim().lowercase()
                 val hit = m == "*" || m.split(',').map { it.trim().removePrefix("*.") }.any { it.isNotEmpty() && (host == it || host.endsWith(".$it")) }
+                if (hit) Crumb.add("userscript ${o.optString("name").take(30)}")
                 if (hit) view.evalJs("(function(){try{" + o.optString("code") + "\n}catch(e){console.error('NymBrows userscript',e)}})();", null)
             }
         }
@@ -1844,9 +1888,9 @@ class BrowserController(val activity: MainActivity) {
         private val SEGMENT_RE = Regex("(seg|segment|frag|fragment|chunk|part)[-_]?\\d+|[-_/]\\d{1,6}\\.(mp4|m4s|m4a|m4v)$", RegexOption.IGNORE_CASE)
         fun isYouTube(host: String) = host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be"
         private val AUDIO_EXT = Regex("\\.(mp3|m4a|aac|oga|opus|flac|wav)(\\?|#|$)", RegexOption.IGNORE_CASE)
-        // v1.5.2: playback-tracking endpoints (ptracking, generate_204) are no longer blocked: YouTube cut
-        // streams that never reported playback.
-        private val YT_AD_PATHS = Regex("youtube\\.com/(pagead/|api/stats/ads|get_midroll_info|youtubei/v1/player/ad_break)|doubleclick\\.net|googleadservices\\.com", RegexOption.IGNORE_CASE)
+        /** Hosts YouTube's player loads from: never blocked (1.5.3, versionCode 13). */
+        val YT_REQUEST_HOST = Regex("^https?://([a-z0-9-]+\\.)*(youtube\\.com|youtube-nocookie\\.com|googlevideo\\.com|ytimg\\.com|youtubei\\.googleapis\\.com)(:\\d+)?(/|$)", RegexOption.IGNORE_CASE)
+        val YT_HOSTS = setOf("youtube.com", "youtube-nocookie.com", "youtu.be")
         fun isHeavyApp(host: String) = isYouTube(host) || host == "instagram.com" || host.endsWith(".instagram.com") ||
             host == "facebook.com" || host.endsWith(".facebook.com") || host.endsWith(".fb.com")
         private val EXCLUDED_MEDIA = com.nymbrows.browser.core.MediaPairing.EXCLUDED

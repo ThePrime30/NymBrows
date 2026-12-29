@@ -47,59 +47,8 @@ object Scripts {
         }catch(e){}})();
     """.trimIndent()
 
-    /**
-     * YouTube ad scriptlet (document start), v1.5.2 "gentle" version: only removes the ad fields from the
-     * player / page JSON as it is parsed (JSON.parse, ytInitialPlayerResponse, ytInitialData) and hides ad
-     * renderers with CSS. It no longer rewrites fetch / XHR responses, never seeks inside the player and
-     * has no MutationObserver: an ad that still plays is muted and sped up until its Skip button appears.
-     */
-    val YOUTUBE_ADBLOCK = """
-        (function(){try{
-          if(window.__nymYT)return;window.__nymYT=1;
-          var KEYS=['adPlacements','playerAds','adSlots','adBreakHeartbeatParams'];
-          var AD_ITEM=/^(adSlotRenderer|promotedSparklesWebRenderer|promotedVideoRenderer|displayAdRenderer|inFeedAdLayoutRenderer|bannerPromoRenderer|statementBannerRenderer|companionAdRenderer|searchPyvRenderer)$/;
-          function prune(o){try{if(!o||typeof o!=='object')return o;
-            for(var i=0;i<KEYS.length;i++)if(KEYS[i] in o)delete o[KEYS[i]];
-            if(o.playerResponse&&typeof o.playerResponse==='object')prune(o.playerResponse);}catch(e){}return o;}
-          function clean(o,d){if(!o||typeof o!=='object'||d>24)return;
-            if(Array.isArray(o)){for(var i=o.length-1;i>=0;i--){var it=o[i];
-                if(it&&typeof it==='object'){var k=Object.keys(it)[0];
-                  if(k&&AD_ITEM.test(k)){o.splice(i,1);continue;}
-                  var c=it.richItemRenderer&&it.richItemRenderer.content;if(c&&AD_ITEM.test(Object.keys(c)[0]||'')){o.splice(i,1);continue;}}
-                clean(it,d+1);}return;}
-            for(var key in o){var v=o[key];if(v&&typeof v==='object')clean(v,d+1);}}
-          var jp=JSON.parse;
-          JSON.parse=function(){var r=jp.apply(this,arguments);try{if(r&&typeof r==='object'&&(r.adPlacements||r.playerAds||r.adSlots||(r.playerResponse&&typeof r.playerResponse==='object')))prune(r);}catch(e){}return r;};
-          var ipr;try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,get:function(){return ipr;},set:function(v){ipr=prune(v);}});}catch(e){}
-          var idata;try{Object.defineProperty(window,'ytInitialData',{configurable:true,get:function(){return idata;},set:function(v){try{clean(v,0);}catch(e){}idata=v;}});}catch(e){}
-          var CSS='ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-display-ad-renderer,'+
-            'ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,'+
-            'ytd-search-pyv-renderer,#masthead-ad,#player-ads,'+
-            'ytm-promoted-sparkles-web-renderer,ytm-promoted-sparkles-text-search-renderer,ytm-promoted-video-renderer,ytm-companion-ad-renderer,ytm-companion-slot,'+
-            'ad-slot-renderer,ytm-ad-slot-renderer,ytm-paid-content-overlay-renderer,'+
-            '.ytp-ad-overlay-container,.ytp-ad-overlay-slot,.ytp-paid-content-overlay,.ytp-featured-product,.ytp-suggested-action,'+
-            'ytm-statement-banner-renderer,ytm-mealbar-promo-renderer{display:none!important}';
-          function style(){if(document.getElementById('__nym_yt'))return;var s=document.createElement('style');s.id='__nym_yt';s.textContent=CSS;(document.head||document.documentElement).appendChild(s);}
-          style();
-          var SKIP='.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button,.ytm-skip-ad-button,button[class*="skip-ad"]';
-          // v1.5.3: acts only on the <video> inside the player that is in its ad state, only while it plays;
-          // restores exactly what it changed when the ad state ends. Never calls play(), never seeks.
-          var touched=null;
-          function restore(){var w=touched;touched=null;if(!w||!w.__nymAd)return;try{w.muted=w.__nymAd.m;w.playbackRate=w.__nymAd.r;}catch(e){}w.__nymAd=null;}
-          function tick(){try{
-            if(document.visibilityState==='hidden')return;
-            var ad=document.querySelector('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting,#movie_player.ad-showing');
-            var v=ad&&ad.querySelector('video');
-            if(touched&&(!ad||touched!==v||!touched.isConnected))restore();
-            if(!ad||!v)return;
-            if(!v.paused){if(!v.__nymAd)v.__nymAd={m:v.muted,r:v.playbackRate||1};touched=v;v.muted=true;try{if(v.playbackRate<8)v.playbackRate=8;}catch(e){}}
-            var b=ad.querySelector(SKIP);if(b&&b.offsetParent!==null)b.click();
-          }catch(e){}}
-          setInterval(tick,500);
-          ['yt-navigate-finish','state-navigateend'].forEach(function(e){window.addEventListener(e,function(){style();},true);});
-          document.addEventListener('DOMContentLoaded',style);
-        }catch(e){}})();
-    """.trimIndent()
+    // 1.5.3 (versionCode 13): the YouTube ad scriptlet was removed. It rewrote the player's data and sped up
+    // its ads, and YouTube's player then stopped mid-video with "Something went wrong".
 
     /**
      * YouTube support (document start, YouTube only, independent of the ad blocker):

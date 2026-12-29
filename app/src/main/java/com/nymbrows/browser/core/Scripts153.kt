@@ -283,13 +283,18 @@ object Scripts153 {
     val YT_PAUSE_GUARD = """
         (function(){try{
           if(window.__nymYTP||window!==window.top)return;window.__nymYTP=1;
+          // 1.5.3 (versionCode 13): a pause counts as the user's only when it follows a tap / click / key
+          // within 800 ms (a scroll's touchstart no longer counts), and the next play() is refused only for
+          // that same video source and only until the user's next tap. YouTube's own pauses (ad breaks,
+          // buffering, source swaps) are never blocked.
           var gid=0,lastG=0;function g(){if(Date.now()<(window.__nymSynth||0))return;gid++;lastG=Date.now();}
-          ['touchstart','pointerdown','mousedown','keydown'].forEach(function(t){addEventListener(t,g,{capture:true,passive:true});});
+          ['click','keydown'].forEach(function(t){addEventListener(t,g,{capture:true,passive:true});});
           document.addEventListener('pause',function(e){var v=e.target;if(!v||v.tagName!=='VIDEO')return;
-            if(Date.now()-lastG<1500&&!v.ended)v.__nymUP={g:gid,src:v.currentSrc||v.src||''};},true);
+            if(Date.now()-lastG<800&&!v.ended&&!v.seeking)v.__nymUP={g:gid,src:v.currentSrc||v.src||''};},true);
+          document.addEventListener('emptied',function(e){var v=e.target;if(v&&v.tagName==='VIDEO')v.__nymUP=null;},true);
           var pl=HTMLMediaElement.prototype.play;
           HTMLMediaElement.prototype.play=function(){try{var u=this.__nymUP;if(u){
-              if(gid===u.g&&(this.currentSrc||this.src||'')===u.src)return Promise.reject(new DOMException('Paused by the user','NotAllowedError'));
+              if(gid===u.g&&(this.currentSrc||this.src||'')===u.src&&document.visibilityState==='visible')return Promise.reject(new DOMException('Paused by the user','NotAllowedError'));
               this.__nymUP=null;}}catch(e){}return pl.apply(this,arguments);};
         }catch(e){}})();
     """.trimIndent()
