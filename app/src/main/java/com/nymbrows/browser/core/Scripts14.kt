@@ -8,42 +8,126 @@ object Scripts14 {
     private fun q(s: String) = JSONObject.quote(s)
 
     /**
-     * Pure black websites (v1.5.2). A page that is already dark (its own dark mode) gets a true #000
-     * background on <html>, <body> and its large near-black layout containers; a light page is turned
-     * black with a colour-matrix inversion (images and video are inverted back). One pass per load or
-     * navigation: no observers, no timers.
+     * Pure black websites. A page that is already dark (its own dark mode) gets a true #000 background on
+     * <html> and <body>; a light page is turned black with a colour-matrix inversion (images and video
+     * are inverted back).
+     *
+     * v1.5.3 fixes, blacken pass: every element whose computed background is a near-black grey (all
+     * channels <= 0x30, roughly neutral, see [PureBlack]) becomes #000, including gradients made only of
+     * such greys; borders and 1-3 px separators in that range become #1a1a1a; very dark text on a
+     * black surface is lifted to a readable grey, other text is never changed. On an inverted page the
+     * same rules run on the inverted colours (near-white greys become white, which shows as black).
+     * The pass runs at document end and on each call, then on DOM mutations, batched every ~300 ms and
+     * processed in small chunks per animation frame (paused while the page is scrolling). It only adds
+     * classes that recolour (no layout change). Calling the script again re-checks the whole page.
      */
-    val PURE_BLACK_ON = """
+    val PURE_BLACK_ON: String = """
         (function(){try{
-          var d=document,root=d.documentElement;if(!root)return;
+          var d=document,root=d.documentElement;if(!root||!d.body)return;
+          if(window.__nymPB){window.__nymPB.run();return;}
+          ${PureBlack.CLASSIFY_JS}
           function lum(c){var m=String(c||'').match(/[\d.]+/g);if(!m||m.length<3)return null;var a=m.length>3?parseFloat(m[3]):1;if(a<0.5)return null;
             return 0.2126*m[0]+0.7152*m[1]+0.0722*m[2];}
           function css(id,t){var s=d.getElementById(id);if(!s){s=d.createElement('style');s.id=id;(d.head||root).appendChild(s);}if(s.textContent!==t)s.textContent=t;}
           function drop(id){var s=d.getElementById(id);if(s)s.remove();}
-          if(!d.body)return;
-          var inv=!!d.getElementById('__nym_pb_inv');
-          var b=lum(getComputedStyle(d.body).backgroundColor);if(b==null)b=lum(getComputedStyle(root).backgroundColor);
-          var sch=getComputedStyle(root).colorScheme||'';
-          var dark=b!=null?b<90:(/dark/.test(sch));
-          if(inv&&!dark){return;}
-          if(dark){drop('__nym_pb_inv');
-            css('__nym_pb','html,body{background-color:#000!important}.__nymBlk{background-color:#000!important}');
-            var l=d.querySelectorAll('body>*,body>*>*,body>*>*>*,body>*>*>*>*,header,nav,main,footer,[role=banner],[role=navigation],[role=main]');
-            var W=innerWidth||1;
-            for(var i=0;i<l.length&&i<700;i++){var e=l[i];if(e.classList.contains('__nymBlk'))continue;var t=e.tagName;
-              if(t==='IMG'||t==='VIDEO'||t==='CANVAS'||t==='IFRAME'||t==='SCRIPT'||t==='STYLE')continue;
-              var v=lum(getComputedStyle(e).backgroundColor);if(v==null||v>=48)continue;
-              if(e.offsetWidth>=W*0.6)e.classList.add('__nymBlk');}
-          }else{drop('__nym_pb');
-            css('__nym_pb_inv','html{filter:invert(1) hue-rotate(180deg)!important;background-color:#fff!important}'+
-              'img,video,picture,canvas,iframe,embed,object,svg image,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important}');}
+          function rules(k,bd,tx){return '.__nymBk{background-color:'+k+'!important}'+
+            '.__nymBkG{background-image:none!important;background-color:'+k+'!important}'+
+            '.__nymBkF{background-color:'+k+'!important;box-shadow:inset 0 0 0 1px '+bd+'!important}'+
+            '.__nymSep{background-image:none!important;background-color:'+bd+'!important}'+
+            '.__nymBdT{border-top-color:'+bd+'!important}.__nymBdR{border-right-color:'+bd+'!important}'+
+            '.__nymBdB{border-bottom-color:'+bd+'!important}.__nymBdL{border-left-color:'+bd+'!important}'+
+            '.__nymTx{color:'+tx+'!important}';}
+          var BK_CLS=['__nymBk','__nymBkG','__nymBkF'],ALL_CLS=BK_CLS.concat(['__nymSep','__nymBdT','__nymBdR','__nymBdB','__nymBdL','__nymTx','__nymBlk']);
+          var mode='dark';
+          function flipC(c){return c?{r:255-c.r,g:255-c.g,b:255-c.b,a:c.a}:c;}
+          function F(c){return mode==='inv'?flipC(c):c;}
+          function decide(){if(!d.body)return;
+            var inv=!!d.getElementById('__nym_pb_inv');
+            var b=lum(getComputedStyle(d.body).backgroundColor);if(b==null)b=lum(getComputedStyle(root).backgroundColor);
+            var sch=getComputedStyle(root).colorScheme||'';
+            var dark=b!=null?b<90:(/dark/.test(sch));
+            if(inv&&!dark){mode='inv';}
+            else if(dark){drop('__nym_pb_inv');mode='dark';css('__nym_pb','html,body{background-color:#000!important}');}
+            else{drop('__nym_pb');mode='inv';
+              css('__nym_pb_inv','html{filter:invert(1) hue-rotate(180deg)!important;background-color:#fff!important}'+
+                'img,video,picture,canvas,iframe,embed,object,svg image,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important}');}
+            css('__nym_pb_bk',mode==='inv'?rules('#fff','#e5e5e5','#373737'):rules('#000','${PureBlack.BORDER}','${PureBlack.TEXT}'));}
+          var SKIP={IMG:1,VIDEO:1,CANVAS:1,IFRAME:1,SCRIPT:1,STYLE:1,PICTURE:1,EMBED:1,OBJECT:1,SOURCE:1,NOSCRIPT:1,LINK:1,META:1,TEMPLATE:1,BR:1,HEAD:1,TITLE:1,HTML:1,BODY:1};
+          var FORM={INPUT:1,TEXTAREA:1,SELECT:1};
+          var SIDES=[['Top','T'],['Right','R'],['Bottom','B'],['Left','L']];
+          var q=[],qi=0,queued=new WeakSet(),full=false,needDecide=false,raf=0,tm=0,lastScroll=0;
+          function push(e){if(e&&e.nodeType===1&&!queued.has(e)){queued.add(e);q.push(e);}}
+          function enqueue(e,deep,cap){push(e);if(deep&&e.getElementsByTagName){var l=e.getElementsByTagName('*'),n=Math.min(l.length,cap||1500);for(var i=0;i<n;i++)push(l[i]);}}
+          function textOwn(e){for(var k=e.firstChild;k;k=k.nextSibling)if(k.nodeType===3&&/\S/.test(k.data))return true;return false;}
+          function step(){
+            if(full){full=false;q=[];qi=0;queued=new WeakSet();var l=d.body.getElementsByTagName('*');for(var i=0;i<l.length&&i<15000;i++)push(l[i]);}
+            if(needDecide){needDecide=false;decide();}
+            var end=Math.min(q.length,qi+400),out=[],dec=new Map(),bgc=new Map();
+            function bgOf(n){var v=bgc.get(n);if(v===undefined){var cs=getComputedStyle(n);v={c:F(P(cs.backgroundColor)),i:cs.backgroundImage};bgc.set(n,v);}return v;}
+            function onBlack(e){for(var n=e,i=0;n&&n.nodeType===1&&i<25;n=n.parentElement,i++){
+                var k=dec.get(n);if(k&&k.bk)return true;
+                if(n.classList&&(n.classList.contains('__nymBk')||n.classList.contains('__nymBkG')||n.classList.contains('__nymBkF')))return true;
+                var v=bgOf(n);if(v.i&&v.i!=='none'){return GR(v.i,mode==='inv'?flipC:null);}
+                if(v.c&&v.c.a>=PB_MIN_A)return L(v.c)<40;}
+              return true;}
+            for(;qi<end;qi++){var e=q[qi];queued.delete(e);
+              try{if(!e.isConnected||SKIP[e.tagName]||e instanceof SVGElement)continue;if(e.id&&e.id.indexOf('__nym')===0)continue;
+                var cs=getComputedStyle(e),add=[],bk=false;
+                var bg=F(P(cs.backgroundColor)),bi=cs.backgroundImage,img=bi&&bi!=='none',gr=img&&GR(bi,mode==='inv'?flipC:null);
+                bgc.set(e,{c:bg,i:bi});
+                if(gr||S(bg)){
+                  var small=e.children.length===0&&!textOwn(e)&&(e.offsetHeight<=3||e.offsetWidth<=3)&&(e.offsetHeight>0||e.offsetWidth>0);
+                  if(small)add.push('__nymSep');
+                  else{bk=true;if(gr)add.push('__nymBkG');else if(FORM[e.tagName]&&!(parseFloat(cs.borderTopWidth)>0))add.push('__nymBkF');else add.push('__nymBk');}}
+                for(var s=0;s<4;s++){var sd=SIDES[s];if(parseFloat(cs['border'+sd[0]+'Width'])>0&&cs['border'+sd[0]+'Style']!=='none'&&B(F(P(cs['border'+sd[0]+'Color']))))add.push('__nymBd'+sd[1]);}
+                if(bk)dec.set(e,{bk:true});
+                if(textOwn(e)&&T(F(P(cs.color)))&&onBlack(e))add.push('__nymTx');
+                if(add.length)out.push([e,add]);
+              }catch(x){}}
+            for(var j=0;j<out.length;j++){var o=out[j];for(var c=0;c<o[1].length;c++)if(!o[0].classList.contains(o[1][c]))o[0].classList.add(o[1][c]);}
+            if(obs)obs.takeRecords();
+            if(qi>=q.length){q=[];qi=0;}
+          }
+          function pump(){raf=0;
+            if(Date.now()-lastScroll<150){if(!tm)tm=setTimeout(function(){tm=0;kick();},160);return;}
+            try{step();}catch(x){}
+            if(qi<q.length||full)kick();}
+          function kick(){if(!raf)raf=requestAnimationFrame(pump);}
+          function later(){if(!tm)tm=setTimeout(function(){tm=0;kick();},300);}
+          var obs=null;
+          try{obs=new MutationObserver(function(rs){
+            for(var i=0;i<rs.length;i++){var r=rs[i];
+              if(r.type==='childList'){for(var k=0;k<r.addedNodes.length;k++){var n=r.addedNodes[k];if(n.nodeType===1)enqueue(n,true,3000);}}
+              else{var t=r.target;if(t===root||t===d.body){needDecide=true;full=true;}
+                else if(t.nodeType===1&&!(t.id&&t.id.indexOf('__nym')===0))enqueue(t,r.attributeName==='class',1500);}}
+            if(q.length>qi||full)later();});
+            obs.observe(root,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style']});}catch(x){}
+          function onScroll(){lastScroll=Date.now();}
+          addEventListener('scroll',onScroll,{passive:true,capture:true});
+          window.__nymPB={
+            run:function(){needDecide=true;full=true;kick();},
+            off:function(){try{if(obs)obs.disconnect();}catch(x){}if(raf)cancelAnimationFrame(raf);if(tm)clearTimeout(tm);raf=0;tm=0;
+              removeEventListener('scroll',onScroll,{capture:true});
+              ALL_CLS.forEach(function(c){d.querySelectorAll('.'+c).forEach(function(e){e.classList.remove(c);});});
+              ['__nym_pb','__nym_pb_inv','__nym_pb_bk'].forEach(drop);try{delete window.__nymPB;}catch(x){window.__nymPB=undefined;}}
+          };
+          decide();full=true;try{step();}catch(x){}kick();
         }catch(e){}})();
     """.trimIndent()
 
     val PURE_BLACK_OFF = """
-        (function(){try{['__nym_pb','__nym_pb_inv'].forEach(function(id){var s=document.getElementById(id);if(s)s.remove();});
+        (function(){try{if(window.__nymPB&&window.__nymPB.off)window.__nymPB.off();
+          ['__nym_pb','__nym_pb_inv','__nym_pb_bk'].forEach(function(id){var s=document.getElementById(id);if(s)s.remove();});
           document.querySelectorAll('.__nymBlk').forEach(function(e){e.classList.remove('__nymBlk');});}catch(e){}})();
     """.trimIndent()
+
+    /** Document-start wrapper: runs [PURE_BLACK_ON] at document end (DOMContentLoaded) in the top frame, except on [exceptions] hosts. */
+    fun pureBlackAtDocEnd(exceptions: Set<String>): String =
+        "(function(EX){try{if(window!==window.top)return;var h=location.hostname.toLowerCase().replace(/^www\\./,'');" +
+            "for(var i=0;i<EX.length;i++){var e=EX[i];if(h===e||h.slice(-e.length-1)==='.'+e)return;}" +
+            "function go(){\n" + PURE_BLACK_ON + "\n}" +
+            "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',go,{once:true});else go();}catch(e){}})(" +
+            JSONArray(exceptions.toList()).toString() + ");"
 
     /**
      * Reports the colour at the very top of the page (for the status-bar strip) and at the bottom

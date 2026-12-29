@@ -41,6 +41,7 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.drawBehind
 import com.nymbrows.browser.core.Vault
 import com.nymbrows.browser.NymApp
 import com.nymbrows.browser.browser.BrowserController
@@ -83,7 +84,8 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
     val pageBottom = tab?.bottomColor
     // Status-bar strip colour = the page's own top colour (never an empty app-coloured band).
     val stripTarget = if (pageTop != null) Color(pageTop) else cs.background
-    val strip by animateColorAsState(stripTarget, tween(220), label = "strip")
+    // Read only in the draw phase (drawBehind), so the colour animation never recomposes or re-lays out the page.
+    val strip = animateColorAsState(stripTarget, tween(220), label = "strip")
     SideEffect {
         val w = c.activity.window
         androidx.core.view.WindowCompat.getInsetsController(w, w.decorView).apply {
@@ -143,13 +145,7 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
     Box(Modifier.fillMaxSize().background(if (onPage && pageBottom != null) Color(pageBottom) else cs.background)) {
         // ---------------- page content (blur source)
         Box(Modifier.fillMaxSize().then(if (blurSource) Modifier.haze(haze) else Modifier)) {
-            // The WebView starts below the status bar (whose strip is painted with the page colour) and runs to
-            // the bottom edge, under the floating controls. Its size depends only on settings and the keyboard,
-            // never on scrolling.
-            Box(Modifier.fillMaxSize().webTopInset(top, hideStatus).imeBottomInset(!editing)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-                WebHost(c)
-            }
+            PageLayer(c, top, hideStatus, editing)
             if (tab == null || tab.showHome) {
                 HomePage(c, app, onSearchClick = { editing = true }, bottomInset = if (top) 80.dp else 84.dp, topPad = if (top) PieceSize + 12.dp else 0.dp)
             }
@@ -165,11 +161,11 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
             Box(
                 Modifier.fillMaxWidth().windowInsetsTopHeight(topSafeInsets())
                     .then(if (top) Modifier.padding(bottom = 0.dp) else Modifier)
-                    .background(strip)
+                    .drawBehind { drawRect(strip.value) }
             )
-            if (top) Box(Modifier.fillMaxWidth().safeTopPadding().height(PieceSize + 12.dp).background(strip))
+            if (top) Box(Modifier.fillMaxWidth().safeTopPadding().height(PieceSize + 12.dp).drawBehind { drawRect(strip.value) })
         } else if (tab != null && !tab.showHome && top) {
-            Box(Modifier.fillMaxWidth().safeTopPadding().height(PieceSize + 12.dp).background(strip))
+            Box(Modifier.fillMaxWidth().safeTopPadding().height(PieceSize + 12.dp).drawBehind { drawRect(strip.value) })
         }
 
         // progress
@@ -315,6 +311,20 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
 
         if (s.showFps) FpsOverlay(Modifier.align(Alignment.TopEnd).safeTopPadding().padding(top = 4.dp, end = 8.dp))
     }
+    }
+}
+
+/**
+ * The page layer: the WebView starts below the status bar (whose strip is painted with the
+ * page colour) and runs to the bottom edge, under the floating controls, which only overlay it. Its size
+ * depends only on settings and the keyboard, never on scrolling. A separate composable with plain
+ * parameters, so page-colour, scroll and toolbar changes recompose BrowserApp without touching it.
+ */
+@Composable
+private fun PageLayer(c: BrowserController, top: Boolean, hideStatus: Boolean, editing: Boolean) {
+    Box(Modifier.fillMaxSize().webTopInset(top, hideStatus).imeBottomInset(!editing)
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+        WebHost(c)
     }
 }
 

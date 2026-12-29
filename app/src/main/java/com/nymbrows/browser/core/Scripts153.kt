@@ -147,8 +147,8 @@ object Scripts153 {
     """.trimIndent()
 
     /**
-     * Pre-roll video-ad skipper for general sites (never YouTube, never trusted / sign-in sites; only
-     * with Aggressive blocking). An ad <video> is one inside an ad container (IMA / VAST / VPAID /
+     * Pre-roll video-ad skipper for general sites (never YouTube, never trusted / sign-in sites; on by
+     * default whenever ad blocking is on, with a per-site off switch). An ad <video> is one inside an ad container (IMA / VAST / VPAID /
      * video.js-ads / JW Player ads / Brightcove / generic "preroll" boxes) or whose player carries an
      * ad-playing state class. It clicks a visible "Skip ad" button in that player; otherwise, for a
      * short (≤ 90 s) ad that is playing, seen on two checks in a row, it mutes it and jumps to its end

@@ -294,7 +294,7 @@ class Settings(context: Context) {
 
     // ---------------------------------------------------------------- v1.5
     // Display
-    private val _refresh = Pref("refresh_rate", "auto")
+    private val _refresh = Pref("refresh_rate", DisplayRate.DEFAULT)
     /** "auto" (system decides), "max", or a refresh rate in Hz (snapped to a supported display mode). */
     var refreshRate: String get() = _refresh.get(); set(v) = _refresh.set(v)
     private val _fps = Pref("show_fps", false)

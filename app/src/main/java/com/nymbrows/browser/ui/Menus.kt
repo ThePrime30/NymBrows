@@ -166,7 +166,7 @@ fun ShieldPanel(c: BrowserController, app: NymApp, onPrivacySettings: () -> Unit
             else "Shield is off for this site. Ads and trackers are allowed here.",
             fontSize = 13.sp, color = cs.onSurfaceVariant,
         )
-        if (on && app.settings.adBlock && app.settings.aggressiveBlocking && !c.isYouTubeTab(tab)) {
+        if (on && app.settings.adBlock && !c.isYouTubeTab(tab)) {
             Spacer(Modifier.height(8.dp))
             val skip = app.settings.isVideoAdSkipOn(host)
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cs.onSurface.copy(alpha = 0.05f)).padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),

@@ -106,6 +106,14 @@ fun NymTheme(settings: Settings, forceDark: Boolean = false, content: @Composabl
         scheme = scheme.copy(background = Color.Black, surface = Color.Black, surfaceContainerLowest = Color.Black,
             surfaceContainerLow = Color(0xFF070707), surfaceContainer = Color(0xFF0E0E0E))
     }
+    if (dark && settings.pureBlackUi) {
+        // Pure black browser UI: every dark-grey surface is #000 (as on pure black websites); only the
+        // separator tone stays #1a1a1a so outlines and dividers remain visible.
+        scheme = scheme.copy(background = Color.Black, surface = Color.Black, surfaceDim = Color.Black, surfaceBright = Color.Black,
+            surfaceContainerLowest = Color.Black, surfaceContainerLow = Color.Black, surfaceContainer = Color.Black,
+            surfaceContainerHigh = Color.Black, surfaceContainerHighest = Color.Black, surfaceTint = Color.Black,
+            surfaceVariant = Color(0xFF1A1A1A))
+    }
     val r = settings.cornerRadius
     val shapes = Shapes(
         extraSmall = RoundedCornerShape((r / 4).dp),

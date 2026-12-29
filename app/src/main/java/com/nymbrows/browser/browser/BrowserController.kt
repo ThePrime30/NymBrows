@@ -442,6 +442,7 @@ class BrowserController(val activity: MainActivity) {
     fun applyPureBlackAll(rebuild: Boolean) {
         if (rebuild) { rebuildWebViews(); return }
         tabs.forEach { t -> t.webView?.let { wv ->
+            installScripts(t)
             wv.setBackgroundColor(if (settings.pureBlackWeb) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
             if (!t.showHome) applyPureBlack(wv, t)
         } }
@@ -466,6 +467,7 @@ class BrowserController(val activity: MainActivity) {
         val ex = settings.pureBlackExceptions.toMutableSet()
         if (!ex.remove(h)) ex.add(h)
         settings.pureBlackExceptions = ex
+        tabs.forEach { installScripts(it) }
         t.webView?.let { applyPureBlack(it, t) }
         show(if (h in ex) "Pure black off on $h" else "Pure black on for $h")
     }
@@ -495,6 +497,8 @@ class BrowserController(val activity: MainActivity) {
             val g = AuthHosts::guard
             if (settings.doNotTrack) add(g(Scripts.DNT), setOf("*"))
             add(g(Scripts153.VIDEO_WATCH), setOf("*"))
+            // Pure black websites: blacken pass at document end (top frame; per-site exceptions skipped).
+            if (settings.pureBlackWeb && settings.javaScript) add(g(Scripts14.pureBlackAtDocEnd(settings.pureBlackExceptions)), setOf("*"))
             if (settings.fingerprintProtection)
                 add(g(Scripts14.fingerprint(settings.shieldDisabledHosts)), setOf("*"))
             add(Scripts.YOUTUBE_SUPPORT,
@@ -506,8 +510,9 @@ class BrowserController(val activity: MainActivity) {
                 if (ytShieldOn()) add(Scripts.YOUTUBE_ADBLOCK,
                     setOf("https://youtube.com", "https://*.youtube.com"))
                 add(g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*"))
-                add(g(videoAdSkipScript()), setOf("*"))
             }
+            // Pre-roll video-ad skipping runs with plain ad blocking (v1.5.3 fixes); per-site off list inside.
+            if (settings.adBlock) add(g(videoAdSkipScript()), setOf("*"))
         }
     }
 
@@ -518,11 +523,12 @@ class BrowserController(val activity: MainActivity) {
         view.evaluateJavascript(Scripts153.VIDEO_WATCH, null)
         tab.pageHost?.let { h -> if (isYouTube(h)) { view.evaluateJavascript(Scripts.YOUTUBE_SUPPORT, null); view.evaluateJavascript(Scripts153.YT_PAUSE_GUARD, null) } }
         if (settings.fingerprintProtection) view.evaluateJavascript(Scripts14.fingerprint(settings.shieldDisabledHosts), null)
-        if (!tab.shieldOn || !settings.adBlock || !settings.aggressiveBlocking) return
+        if (!tab.shieldOn || !settings.adBlock) return
         val host = tab.pageHost ?: return
+        if (!isYouTube(host)) view.evaluateJavascript(videoAdSkipScript(), null)
+        if (!settings.aggressiveBlocking) return
         if (host == "youtube.com" || host.endsWith(".youtube.com")) view.evaluateJavascript(Scripts.YOUTUBE_ADBLOCK, null)
         view.evaluateJavascript(Scripts.antiPopup(settings.shieldDisabledHosts), null)
-        if (!isYouTube(host)) view.evaluateJavascript(videoAdSkipScript(), null)
     }
 
     /** Pre-roll ad skipper, switched off on sites in the shield panel's list (and where the shield is off). */
@@ -1235,7 +1241,7 @@ class BrowserController(val activity: MainActivity) {
                 }
                 // v1.5.3: pre-roll video-ad requests (VAST / VMAP tags, IMA ad requests, video ad servers); the IMA SDK
                 // loader itself stays, so players that need it get "no ad" and start the video.
-                if (settings.adBlock && settings.aggressiveBlocking && tab.pageHost?.let { !isYouTube(it) && settings.isVideoAdSkipOn(it) } == true &&
+                if (settings.adBlock && tab.pageHost?.let { !isYouTube(it) && settings.isVideoAdSkipOn(it) } == true &&
                     VIDEO_AD_REQ.containsMatchIn(url)) {
                     main.post { tab.blockedAds++; tab.logBlock(url, false); settings.totalBlocked = settings.totalBlocked + 1 }
                     return AdBlocker.emptyResponse()
