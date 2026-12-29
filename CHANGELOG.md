@@ -4,24 +4,39 @@ All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `
 
 ## [1.5.3] - 2026-12-29 (versionCode 12) - WebView compatibility
 ### Fixed
-- The app could close right after a page loaded with the newest Android System WebView (160.x). Audit fixes:
-  the incognito WebView profile is now set before any other call on a new WebView; document-start script handlers
-  are never called after their WebView was destroyed (crashed tab / theme rebuild) and their origin rules are
-  validated and de-duplicated; Client Hints (user-agent metadata) are no longer re-sent on every page start,
-  only when the UA profile changes; renderer priority is set only when it changes and is never waived; every
-  evaluateJavascript goes through a guard (no destroyed WebView, no oversized script, callback errors caught);
-  Safe Browsing is enabled through androidx.webkit behind its feature check; the reader view's WebView is
-  destroyed when the reader closes; the incognito profile is deleted only once no incognito WebView is left.
+- WebView 160 compatibility: the app could close right after a page loaded with the newest Android System
+  WebView (160.x). The user agent and its Client Hints (user-agent metadata) are no longer re-applied on every
+  navigation, only when the UA profile changes. Plus 7 more fixes from the audit: the incognito WebView profile
+  is now set before any other call on a new WebView; document-start script handlers are never called after
+  their WebView was destroyed (crashed tab / theme rebuild) and their origin rules are validated and
+  de-duplicated; renderer priority is set only when it changes and is never waived; every evaluateJavascript
+  goes through a guard (no destroyed WebView, no oversized script, callback errors caught); Safe Browsing is
+  enabled through androidx.webkit behind its feature check; the reader view's WebView is destroyed when the
+  reader closes; the incognito profile is deleted only once no incognito WebView is left.
+- Crash hardening: WebView callbacks, page-bridge calls, saved settings and startup steps are guarded, a crashed
+  page renderer is handled instead of taking the whole app down, and a page that keeps crashing is not reloaded
+  in a loop.
+- Strict video targeting: Download, Save to Playlist, Float and Fullscreen use only the video you tapped or the
+  one clearly on screen. When two videos are equally visible, or a stream can't be matched to the video for sure,
+  NymBrows says it couldn't detect the video instead of guessing.
 ### Added
-- Crash log: Android's own exit reasons (ApplicationExitInfo, Android 11+) for the last 3 exits, with the
-  native tombstone / ANR trace (capped at 64 KB) for crashes the Java handler never sees. Every log names the
-  WebView package and version.
-- WebView compatibility mode (Settings › About): turns on by itself after a native crash, a crash within 60 s
-  of start or a WebView renderer exit, and uses only basic WebView features (no profiles, no document-start
-  scripts, no renderer priority, no Client Hints overrides). It turns off by itself after a WebView update.
+- Automatic WebView compatibility mode (Settings › About): turns on by itself after a native crash, a crash
+  within 60 s of start or a WebView renderer exit, and uses only basic WebView features (no profiles, no
+  document-start scripts, no renderer priority, no Client Hints overrides). It turns off by itself after a
+  WebView update.
+- Exit-reason crash log: Android's own exit reasons (ApplicationExitInfo, Android 11+) for the last 3 exits, with
+  the native tombstone / ANR trace (capped at 64 KB) for crashes the Java handler never sees. Every log names the
+  WebView package and version. The next launch after a crash offers "Share crash log"; it is also in
+  Settings › About.
+- YouTube fullscreen: the first tap on fullscreen works, wide videos turn to landscape, and a small overlay
+  (Lock, Rotate, Float) appears; Lock blocks every touch on the video until you unlock it.
 ### Changed
-- Pure black websites: near-black greys up to #363636 (still neutral only) become black, so Google's #303134
-  search box turns black too.
+- Pure black (AMOLED) websites: near-black grey surfaces (neutral greys up to #363636) become black on all search
+  engines, so Google's #303134 search box turns black too.
+- Video ad skip is on by default.
+- Smoother scrolling.
+- The highest refresh rate the screen offers is used by default (at the current resolution).
+- Empty-state text in Playlist, Downloads, History and Bookmarks is centered and padded.
 
 ## [1.5.5] - 2026-12-29 (versionCode 11)
 ### Fixed
