@@ -325,7 +325,7 @@ fun ReaderView(content: ReaderContent, onClose: () -> Unit) {
             factory = { ctx ->
                 WebView(ctx).apply {
                     settings.javaScriptEnabled = false
-                    webViewClient = object : WebViewClient() {}
+                    webViewClient = com.nymbrows.browser.browser.RendererSafeClient()
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 }
             },

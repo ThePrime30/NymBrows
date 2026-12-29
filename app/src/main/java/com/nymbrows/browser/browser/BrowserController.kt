@@ -857,7 +857,7 @@ class BrowserController(val activity: MainActivity) {
             GeolocationPermissions.getInstance().clearAll()
         }
         if (cache) {
-            (tabs.firstNotNullOfOrNull { it.webView } ?: WebView(activity).also { w -> main.post { w.destroy() } }).clearCache(true)
+            (tabs.firstNotNullOfOrNull { it.webView } ?: WebView(activity).also { w -> w.webViewClient = RendererSafeClient(); main.post { w.destroy() } }).clearCache(true)
             activity.cacheDir.deleteRecursively()
         }
         show("Browsing data cleared")
@@ -1412,9 +1412,14 @@ class BrowserController(val activity: MainActivity) {
             val now = android.os.SystemClock.elapsedRealtime()
             val again = now - tab.rendererGoneAt < 20_000
             tab.rendererGoneAt = now
+            // The dead WebView must leave the view tree and be destroyed now (the API contract): left attached,
+            // the host keeps drawing / calling into a WebView without a renderer. Only the replacement WebView
+            // is created later, never inside this callback (other WebViews on the same renderer are still
+            // being told about the same exit).
+            if (tab.webView === view) runCatching { destroy(tab) }
+            else runCatching { (view.parent as? android.view.ViewGroup)?.removeView(view); view.destroy() }
             main.post {
-                runCatching { destroy(tab) }
-                if (url != null && !tab.showHome) {
+                if (url != null && !tab.showHome && tabs.any { it === tab } && tab.webView == null) {
                     if (again) { tab.pendingUrl = url; show("This page keeps crashing. Tap reload to try again") }
                     else if (tab.id == currentId) { ensureWebView(tab); load(tab, url); show("Page crashed and was reloaded") } else tab.pendingUrl = url
                 }
@@ -1553,7 +1558,8 @@ class BrowserController(val activity: MainActivity) {
 
         override fun onCloseWindow(window: WebView?) { if (window == null) return; CrashLog.guard("onCloseWindow") { onCloseWindow0(window) } }
         private fun onCloseWindow0(window: WebView) {
-            tabs.firstOrNull { it.webView === window }?.let { closeTab(it.id) }
+            // window.close() from the page: never destroy a WebView inside its own callback.
+            tabs.firstOrNull { it.webView === window }?.let { t -> main.post { closeTab(t.id) } }
         }
 
         override fun onShowFileChooser(webView: WebView?, filePathCallback: ValueCallback<Array<Uri>>?, fileChooserParams: FileChooserParams?): Boolean { if (webView == null || filePathCallback == null || fileChooserParams == null) return false; return CrashLog.guard("onShowFileChooser", false) { onShowFileChooser0(webView, filePathCallback, fileChooserParams) } }
@@ -1804,4 +1810,16 @@ class JsBridge(private val tab: BrowserTab, private val c: BrowserController) {
     @android.webkit.JavascriptInterface
     fun blockElement(selector: String?) = CrashLog.guard("JsBridge.blockElement") { blockElement0(selector ?: return@guard) }
     private fun blockElement0(selector: String) { main.post { c.blockElement(tab, selector) } }
+}
+
+/**
+ * Client for helper WebViews (reader view, cache clearing). All of the app's WebViews share one renderer
+ * process; if it exits and any WebView on it does not handle onRenderProcessGone, Android ends the whole app
+ * (no Java exception, so no crash log). This one only says "handled".
+ */
+open class RendererSafeClient : android.webkit.WebViewClient() {
+    override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+        runCatching { (view?.parent as? android.view.ViewGroup)?.removeView(view); view?.destroy() }
+        return true
+    }
 }
