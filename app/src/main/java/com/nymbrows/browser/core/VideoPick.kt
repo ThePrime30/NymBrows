@@ -54,13 +54,34 @@ object VideoPick {
     fun eligible(c: VideoCandidate): Boolean =
         !c.hidden && !c.occluded && c.ratio >= MIN_RATIO && c.visibleArea > 0 && c.cssWidth >= MIN_W && c.cssHeight >= MIN_H
 
+    /** Two candidates whose visible areas are this close (and play / advance alike) are a tie: not certain. */
+    private const val TIE = 0.85
+
     fun choose(cands: List<VideoCandidate>): VideoCandidate? {
         val ok = cands.filter(::eligible)
         if (ok.isEmpty()) return null
         val maxArea = ok.maxOf { it.visibleArea }
-        return ok.filter { it.visibleArea >= maxArea * COMPARABLE }
+        val ranked = ok.filter { it.visibleArea >= maxArea * COMPARABLE }
             .sortedWith(compareByDescending<VideoCandidate> { it.advancing }.thenByDescending { it.playing }.thenByDescending { it.visibleArea })
-            .first()
+        val first = ranked.first()
+        // Two equally visible videos in the same state (both paused, or both playing): we can't tell which
+        // one the user means, so report "couldn't detect" instead of guessing.
+        val second = ranked.getOrNull(1)
+        if (second != null && second.advancing == first.advancing && second.playing == first.playing &&
+            second.visibleArea >= first.visibleArea * TIE) return null
+        return first
+    }
+
+    /**
+     * The element the user pointed at (long-press): the candidate with that [index] whose source is still
+     * [src] (when known) and that is not hidden. Never another video on the page.
+     */
+    fun byTarget(cands: List<VideoCandidate>, index: Int, src: String): VideoCandidate? {
+        if (index < 0) return null
+        val c = cands.firstOrNull { it.index == index } ?: return null
+        if (src.isNotEmpty() && c.src != src) return null
+        if (c.hidden || c.visibleArea <= 0) return null
+        return c
     }
 
     fun parseList(json: String?): List<VideoCandidate> {
@@ -87,14 +108,15 @@ data class ResolvedStream(val url: String, val kind: String, val audioUrl: Strin
  *  - an MSE (blob:) element uses the video / audio files the page script saw feeding THAT element's
  *    MediaSource; a missing audio file is matched by the same Meta asset id;
  *  - without that, a Meta DASH file is accepted only when exactly one sniffed asset has the element's
- *    duration; an HLS player only when the page loaded exactly one master playlist.
+ *    duration; an HLS player only when the page loaded exactly one master playlist and has one video.
  * Otherwise null ("couldn't detect"), never "the newest file fetched", which on Instagram is usually
  * the next, preloaded reel.
  */
 object StreamResolver {
     private val HLS = Regex("\\.m3u8(\\?|#|$)", RegexOption.IGNORE_CASE)
 
-    fun resolve(c: VideoCandidate, sniffed: List<String>): ResolvedStream? {
+    /** [videosOnPage] = <video> elements with a source on the page (an unmapped HLS master needs it to be 1). */
+    fun resolve(c: VideoCandidate, sniffed: List<String>, videosOnPage: Int = 1): ResolvedStream? {
         val src = c.src
         if (src.startsWith("http")) {
             if (MediaPairing.isExcluded(src)) return null
@@ -122,7 +144,8 @@ object StreamResolver {
             val aUrl = meta.lastOrNull { MediaPairing.isAudioOnly(it) && MediaPairing.assetId(it) == asset }?.let { MediaPairing.normalize(it) }
             return ResolvedStream(vUrl, "video", aUrl)
         }
-        if (masters.size == 1) return ResolvedStream(masters[0], "hls", null)
+        // One master playlist is only certain to be this element's when it is the only video on the page.
+        if (masters.size == 1 && videosOnPage <= 1) return ResolvedStream(masters[0], "hls", null)
         return null
     }
 }

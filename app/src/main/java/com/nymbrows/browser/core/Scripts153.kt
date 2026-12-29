@@ -128,23 +128,103 @@ object Scripts153 {
         }catch(e){}})();
     """.trimIndent()
 
-    /**
-     * Page fullscreen for the video on screen (YouTube, DRM and unmapped MSE players): the most visible
-     * <video>'s own player box goes fullscreen (so the site's controls, pause included, keep working).
-     * It never calls play().
-     */
-    val PAGE_FULLSCREEN = """
-        (function(){try{
+    /** Picks the target <video>: [index] into querySelectorAll('video') (as __nymVideoList numbers them), or the most visible one. */
+    private fun pickJs(index: Int) = """
           var vs=[].slice.call(document.querySelectorAll('video'));if(!vs.length)return 'none';
-          var vw=innerWidth||1,vh=innerHeight||1,best=null,ba=0;
-          vs.forEach(function(v){var r=v.getBoundingClientRect();var w=Math.max(0,Math.min(r.right,vw)-Math.max(r.left,0)),h=Math.max(0,Math.min(r.bottom,vh)-Math.max(r.top,0));
-            var a=w*h;if(!v.paused)a*=1.5;if(a>ba){ba=a;best=v;}});
+          var best=null,IDX=$index;
+          if(IDX>=0){best=vs[IDX]||null;}
+          else{var vw=innerWidth||1,vh=innerHeight||1,ba=0;
+            vs.forEach(function(v){var r=v.getBoundingClientRect();var w=Math.max(0,Math.min(r.right,vw)-Math.max(r.left,0)),h=Math.max(0,Math.min(r.bottom,vh)-Math.max(r.top,0));
+              var a=w*h;if(!v.paused)a*=1.5;if(a>ba){ba=a;best=v;}});}
           if(!best)return 'none';
-          var box=best.closest('.html5-video-player,#movie_player,.video-js,.jwplayer,.plyr,.vjs-player')||best;
-          var f=box.requestFullscreen||box.webkitRequestFullscreen||best.webkitEnterFullscreen;
-          if(f){f.call(box===best||f===best.webkitEnterFullscreen?best:box);return 'ok';}return 'nofs';
+          var YT=/(^|\.)(youtube\.com|youtube-nocookie\.com)${'$'}/.test(location.hostname);
+          var box=best.closest('#movie_player,.html5-video-player,.video-js,.jwplayer,.plyr,.vjs-player')||best;
+          function fsBtn(){var q=YT?'.ytp-fullscreen-button,button.fullscreen-icon,.fullscreen-icon button,button[aria-label*="ull screen" i]'
+              :'.vjs-fullscreen-control,.jw-icon-fullscreen,.plyr__control[data-plyr="fullscreen"],button[aria-label*="ullscreen" i],button[aria-label*="ull screen" i]';
+            var root=YT?(best.closest('#player-container-id,#player,ytm-player,#movie_player,.html5-video-player')||document):box;
+            return root.querySelector(q)||(YT?document.querySelector(q):null);}
+    """
+
+    /**
+     * Step 1 of page fullscreen from a native tap (which carries no user activation): finds a spot where
+     * a real (injected) tap gives the page a user gesture without side effects, in WebView pixels:
+     *  - "btn": the player's own visible fullscreen button (desktop YouTube, video.js, JW, Plyr): the tap
+     *    itself enters fullscreen through the site's own code;
+     *  - "video": mobile YouTube's video surface near its left edge (a tap there only shows the controls);
+     *  - "spot": a plain, non-interactive spot of the page outside the player.
+     * Returns 'none' without a video, 'nospot' when no safe spot exists, 'already' when in fullscreen.
+     * Marks the next ~900 ms as synthetic so the YouTube pause guard does not count it as the user's touch.
+     */
+    fun gesturePoint(index: Int) = """
+        (function(){try{
+          if(document.fullscreenElement||document.webkitFullscreenElement)return 'already';
+          ${pickJs(index)}
+          window.__nymSynth=Date.now()+900;
+          var vv=window.visualViewport,sc=vv?vv.scale:1,ox=vv?vv.offsetLeft:0,oy=vv?vv.offsetTop:0,dpr=window.devicePixelRatio||1;
+          var vw=innerWidth||1,vh=innerHeight||1;
+          function out(m,x,y){return JSON.stringify({m:m,x:(x-ox)*sc*dpr,y:(y-oy)*sc*dpr});}
+          var BAD='a,button,input,select,textarea,label,summary,video,audio,iframe,[role="button"],[role="link"],[role="menuitem"],[role="tab"],[role="slider"],[onclick],[tabindex],[contenteditable],[draggable="true"]';
+          function inView(x,y){return x>4&&y>4&&x<vw-4&&y<vh-4;}
+          var b=fsBtn();
+          if(b){var r=b.getBoundingClientRect();var x=(r.left+r.right)/2,y=(r.top+r.bottom)/2;
+            if(r.width>=12&&r.height>=12&&inView(x,y)){var cs=getComputedStyle(b);var e=document.elementFromPoint(x,y);
+              if(cs.visibility!=='hidden'&&parseFloat(cs.opacity)>0.2&&e&&(e===b||b.contains(e))&&!/^m\./.test(location.hostname))return out('btn',x,y);}}
+          if(YT){var r2=best.getBoundingClientRect();var pts=[[0.06,0.30],[0.06,0.62],[0.94,0.62]];
+            for(var i=0;i<pts.length;i++){var px=r2.left+r2.width*pts[i][0],py=r2.top+r2.height*pts[i][1];if(!inView(px,py))continue;
+              var el=document.elementFromPoint(px,py);if(!el||!box.contains(el))continue;
+              var c=el.closest('a,button,input,[role="button"],[role="slider"]');if(c&&box.contains(c))continue;return out('video',px,py);}}
+          var pb=box.getBoundingClientRect();
+          for(var gy=0.20;gy<=0.95;gy+=0.075){for(var gx=0.08;gx<=0.92;gx+=0.14){var sx=vw*gx,sy=vh*gy;
+            if(sx>=pb.left-8&&sx<=pb.right+8&&sy>=pb.top-8&&sy<=pb.bottom+8)continue;
+            var t=document.elementFromPoint(sx,sy);if(!t||t===document.documentElement)continue;
+            if(t.closest(BAD))continue;var ts=getComputedStyle(t);if(ts.cursor==='pointer')continue;
+            return out('spot',sx,sy);}}
+          window.__nymSynth=0;return 'nospot';
         }catch(e){return 'err';}})();
     """.trimIndent()
+
+    /**
+     * Step 2 of page fullscreen (inside the user activation the injected tap gave): presses the player's
+     * own fullscreen button when it has one (YouTube's .ytp-fullscreen-button / the mobile player's
+     * fullscreen control, video.js, JW, Plyr), returns 'nobtn' without one (the caller then uses [pageFullscreenRaw]). Never calls play().
+     */
+    fun pageFullscreen(index: Int) = """
+        (function(){try{
+          if(document.fullscreenElement||document.webkitFullscreenElement)return 'already';
+          ${pickJs(index)}
+          var b=fsBtn();
+          if(b){try{b.click();}catch(e){}return 'button';}
+          return 'nobtn';
+        }catch(e){return 'err';}})();
+    """.trimIndent()
+
+    /**
+     * Last resort: requestFullscreen on the target video's player box (used only when the site's own
+     * fullscreen control did not open it).
+     */
+    fun pageFullscreenRaw(index: Int) = """
+        (function(){try{
+          window.__nymFsRaw=function(ix){try{
+            if(document.fullscreenElement||document.webkitFullscreenElement)return;
+            var vs=[].slice.call(document.querySelectorAll('video'));var best=ix>=0?vs[ix]:null;
+            if(!best){var vw=innerWidth||1,vh=innerHeight||1,ba=0;vs.forEach(function(v){var r=v.getBoundingClientRect();var w=Math.max(0,Math.min(r.right,vw)-Math.max(r.left,0)),h=Math.max(0,Math.min(r.bottom,vh)-Math.max(r.top,0));var a=w*h;if(!v.paused)a*=1.5;if(a>ba){ba=a;best=v;}});}
+            if(!best)return;var box=best.closest('#movie_player,.html5-video-player,.video-js,.jwplayer,.plyr,.vjs-player')||best;
+            var f=box.requestFullscreen||box.webkitRequestFullscreen,t=box;if(!f){t=best;f=best.requestFullscreen||best.webkitRequestFullscreen||best.webkitEnterFullscreen;}
+            if(f){var p=f.call(t);if(p&&p.catch)p.catch(function(){});}}catch(e){}};
+          if(document.fullscreenElement||document.webkitFullscreenElement)return 'already';
+          if(!document.querySelector('video'))return 'none';
+          __nymFsRaw($index);return 'ok';
+        }catch(e){return 'err';}})();
+    """.trimIndent()
+
+    /** Page fullscreen for the most visible video (kept for callers without a target). */
+    val PAGE_FULLSCREEN get() = pageFullscreenRaw(-1)
+
+    /** Width x height of the video in page fullscreen (or the most visible one), '' when unknown. */
+    val FULLSCREEN_VIDEO_SIZE = "(function(){try{var e=document.fullscreenElement||document.webkitFullscreenElement;var v=null;" +
+        "if(e){v=e.tagName==='VIDEO'?e:e.querySelector('video');}" +
+        "if(!v||!v.videoWidth){var b=0;document.querySelectorAll('video').forEach(function(x){var r=x.getBoundingClientRect();var a=r.width*r.height*(x.paused?1:2);if(x.videoWidth&&a>b){b=a;v=x;}});}" +
+        "return v&&v.videoWidth?v.videoWidth+'x'+v.videoHeight:'';}catch(x){return '';}})()"
 
     /**
      * Pre-roll video-ad skipper for general sites (never YouTube, never trusted / sign-in sites; on by
@@ -203,7 +283,7 @@ object Scripts153 {
     val YT_PAUSE_GUARD = """
         (function(){try{
           if(window.__nymYTP||window!==window.top)return;window.__nymYTP=1;
-          var gid=0,lastG=0;function g(){gid++;lastG=Date.now();}
+          var gid=0,lastG=0;function g(){if(Date.now()<(window.__nymSynth||0))return;gid++;lastG=Date.now();}
           ['touchstart','pointerdown','mousedown','keydown'].forEach(function(t){addEventListener(t,g,{capture:true,passive:true});});
           document.addEventListener('pause',function(e){var v=e.target;if(!v||v.tagName!=='VIDEO')return;
             if(Date.now()-lastG<1500&&!v.ended)v.__nymUP={g:gid,src:v.currentSrc||v.src||''};},true);

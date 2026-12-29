@@ -878,14 +878,68 @@ class BrowserController(val activity: MainActivity) {
         }
     }
 
-    fun floatVideo() {
-        val wv = current?.webView ?: return
+    /** Floats the page's own player (picture-in-picture of its fullscreen view). [index] = target <video>, -1 = most visible. */
+    fun floatVideo(index: Int = -1) {
+        val tab = current ?: return
+        tab.webView ?: return
         if (customView != null) { activity.enterPip(); return }
         pendingPip = true
-        wv.evalJs(Scripts.VIDEO_FULLSCREEN) { r ->
-            if (r?.contains("none") == true) { pendingPip = false; show("No video found on this page") }
-            else main.postDelayed({ if (pendingPip && customView == null) { pendingPip = false; activity.enterPip() } }, 1200)
+        pageFullscreen(tab, index, onNone = { pendingPip = false; show("No video found on this page") })
+        main.postDelayed({ if (pendingPip && customView == null) { pendingPip = false; activity.enterPip() } }, 1800)
+    }
+
+    /**
+     * Page fullscreen from a native tap (the video pill, the overlay, the long-press menu). A tap on our
+     * own UI gives the page no user activation, so a plain requestFullscreen() from evaluateJavascript is
+     * refused; that is why the pill used to need several taps (it only worked once a recent touch on the
+     * page itself still counted). Here a real touch is injected into the WebView first, on the player's
+     * own fullscreen button when it is visible (the site enters fullscreen itself, which ends in
+     * onShowCustomView) or on a side-effect-free spot, and then the player's own fullscreen control is
+     * pressed inside that activation; requestFullscreen on the player box is only the last fallback.
+     */
+    fun pageFullscreen(tab: BrowserTab, index: Int = -1, onNone: (() -> Unit)? = null) {
+        val wv = tab.webView ?: return
+        if (customView != null) return
+        fun raw(delayMs: Long) = main.postDelayed({
+            if (customView == null && tab.webView === wv) wv.evalJs(Scripts153.pageFullscreenRaw(index), null)
+        }, delayMs)
+        wv.evalJs(Scripts153.gesturePoint(index)) { r -> CrashLog.guard("pageFullscreen") {
+            val str = jsString(r)
+            if (str == "none") { if (onNone != null) onNone() else show("No video found on this page"); return@guard }
+            if (str == "already") return@guard
+            val o = runCatching { JSONObject(str) }.getOrNull()
+            if (o != null && tab.webView === wv) injectTap(wv, o.optDouble("x", -1.0).toFloat(), o.optDouble("y", -1.0).toFloat())
+            if (o?.optString("m") == "btn") { raw(900); return@guard } // the tap itself pressed the site's fullscreen button
+            main.postDelayed({
+                if (customView != null || tab.webView !== wv) return@postDelayed
+                wv.evalJs(Scripts153.pageFullscreen(index)) { r2 ->
+                    when {
+                        r2?.contains("nobtn") == true -> raw(0)
+                        r2?.contains("button") == true -> raw(800)
+                    }
+                }
+            }, if (o != null) 160L else 0L)
+        } }
+    }
+
+    /** A JS result string without its JSON quoting. */
+    private fun jsString(r: String?): String =
+        if (r != null && r.startsWith("\"")) runCatching { JSONArray("[$r]").getString(0) }.getOrDefault(r) else r ?: ""
+
+    /** One real finger tap at view pixel ([x], [y]) on [v] (gives the page a user activation). */
+    private fun injectTap(v: View, x: Float, y: Float) {
+        if (x < 0f || y < 0f || x > v.width || y > v.height) return
+        val props = arrayOf(android.view.MotionEvent.PointerProperties().apply { id = 0; toolType = android.view.MotionEvent.TOOL_TYPE_FINGER })
+        fun ev(down: Long, t: Long, action: Int): android.view.MotionEvent {
+            val pc = android.view.MotionEvent.PointerCoords().apply { this.x = x; this.y = y; pressure = 1f; size = 0.05f }
+            return android.view.MotionEvent.obtain(down, t, action, 1, props, arrayOf(pc), 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
         }
+        val t0 = SystemClock.uptimeMillis()
+        ev(t0, t0, android.view.MotionEvent.ACTION_DOWN).let { e -> runCatching { v.dispatchTouchEvent(e) }; e.recycle() }
+        main.postDelayed({
+            val e = ev(t0, SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP)
+            runCatching { v.dispatchTouchEvent(e) }; e.recycle()
+        }, 45)
     }
 
     fun scanMedia() { current?.webView?.evalJs(Scripts.MEDIA_SCAN, null) }
@@ -1101,32 +1155,42 @@ class BrowserController(val activity: MainActivity) {
      * Measures every <video> on the page right now and picks the one on screen (largest visible area,
      * at least 50 % visible, preferring one that plays and advances): never a cached element.
      */
-    fun pickVideo(tab: BrowserTab, cb: (VideoCandidate?, List<VideoCandidate>) -> Unit) {
+    fun pickVideo(tab: BrowserTab, target: VideoInfo? = null, cb: (VideoCandidate?, List<VideoCandidate>) -> Unit) {
         val wv = tab.webView ?: run { cb(null, emptyList()); return }
         wv.evalJs("window.__nymVideoList?window.__nymVideoList():'null'") { r ->
             val list = VideoPick.parseList(r)
-            cb(VideoPick.choose(list), list)
+            // A video the user long-pressed: exactly that element (same index and source) or nothing.
+            val c = if (target != null) VideoPick.byTarget(list, target.index, target.src) else VideoPick.choose(list)
+            cb(c, list)
         }
     }
+
+    /** <video> elements on the page that have a source (an unmapped HLS master is only trusted when there is one). */
+    private fun videosOnPage(all: List<VideoCandidate>) = all.count { it.src.isNotEmpty() }
 
     private fun sniffed(tab: BrowserTab) = tab.media.filter { it.kind == "video" || it.kind == "audio" || it.kind == "hls" }.map { it.url }
 
     fun isYouTubeTab(tab: BrowserTab?) = tab?.pageHost?.let { isYouTube(it) } == true
 
     /** Video toolbar: open the video on screen in the NymBrows player (fullscreen or picture-in-picture). */
-    fun videoToPlayer(pip: Boolean) {
+    fun videoToPlayer(pip: Boolean, target: VideoInfo? = null) {
         val tab = current ?: return
         val wv = tab.webView ?: return
         if (isYouTubeTab(tab)) {
-            // YouTube is never played natively: the page's own player goes fullscreen / floats.
-            if (pip) floatVideo() else wv.evalJs(Scripts153.PAGE_FULLSCREEN, null)
+            // YouTube is never played natively (no stream is read): the page's own player goes fullscreen / floats.
+            pickVideo(tab, target) { c, _ ->
+                if (target != null && c == null) { show(notDetected); return@pickVideo }
+                val ix = c?.index ?: -1
+                if (pip) floatVideo(ix) else pageFullscreen(tab, ix)
+            }
             return
         }
-        pickVideo(tab) { c, _ ->
-            val st = c?.let { StreamResolver.resolve(it, sniffed(tab)) }
+        pickVideo(tab, target) { c, all ->
+            val st = c?.let { StreamResolver.resolve(it, sniffed(tab), videosOnPage(all)) }
             if (c == null || st == null) {
-                // A video we can't map (DRM, worker-fed MSE): Float still works with the page's own player.
-                if (pip && c != null) floatVideo() else show(notDetected)
+                // A video we can't map (DRM, worker-fed MSE): Float still works with the page's own player,
+                // for that same element only.
+                if (pip && c != null) floatVideo(c.index) else show(notDetected)
                 return@pickVideo
             }
             val pos = (c.time * 1000).toLong()
@@ -1156,17 +1220,20 @@ class BrowserController(val activity: MainActivity) {
     }
 
     /** Download sheet for the video on screen (the pill's Download / Save to Playlist, the toolbar's media button). */
-    fun openQualitySheet(playlist: Boolean) {
+    fun openQualitySheet(playlist: Boolean, target: VideoInfo? = null) {
         val tab = current ?: return
         if (isYouTubeTab(tab)) { show("YouTube videos can't be downloaded"); return }
         scanMedia()
-        pickVideo(tab) { c, all ->
+        pickVideo(tab, target) { c, all ->
             if (c == null) {
-                // No video on screen: pages that only link to media files keep the plain list.
-                if (all.none { it.playing } && tab.media.isNotEmpty()) qualitySheetPlaylist = playlist else show(notDetected)
+                // No video on screen: pages that only link to media files keep the plain list. Never when the
+                // user pointed at a video, or a video plays / streams (MSE) on the page: the list would then
+                // hold other videos' files.
+                if (target == null && all.none { it.playing || it.src.startsWith("blob:") } && tab.media.isNotEmpty()) qualitySheetPlaylist = playlist
+                else show(notDetected)
                 return@pickVideo
             }
-            val st = StreamResolver.resolve(c, sniffed(tab)) ?: run { show(notDetected); return@pickVideo }
+            val st = StreamResolver.resolve(c, sniffed(tab), videosOnPage(all)) ?: run { show(notDetected); return@pickVideo }
             uiScope.launch {
                 if (st.kind == "hls" && !tab.hlsVariants.containsKey(st.url)) {
                     loadHlsVariants(tab, MediaItem(st.url, "hls", tab.title))
@@ -1257,7 +1324,7 @@ class BrowserController(val activity: MainActivity) {
         if (str == null || str == "null") return null
         val o = JSONObject(str)
         VideoInfo(o.optString("src"), o.optDouble("time", 0.0), o.optDouble("dur", 0.0), o.optInt("w"), o.optInt("h"), o.optString("title"), o.optString("page"),
-            o.optString("vurl"), o.optString("aurl"))
+            o.optString("vurl"), o.optString("aurl"), o.optInt("i", -1))
     }.getOrNull()
 
     // ---------------------------------------------------------------- clients
@@ -1575,6 +1642,9 @@ class BrowserController(val activity: MainActivity) {
             if (customView != null) { callback.onCustomViewHidden(); return }
             customView = view
             customViewCallback = callback
+            fsLocked = false
+            fsUserRotated = false
+            fsTouchTick++
             barsVisible = true
             // Immersive (bars come back with a swipe and hide again) for the whole fullscreen session.
             activity.setFullscreen(true)
@@ -1665,44 +1735,66 @@ class BrowserController(val activity: MainActivity) {
 
     /** Orientation before page fullscreen started (restored when it ends); null = not changed by us. */
     private var orientationBeforeFs: Int? = null
+    /** The user turned the screen with the overlay's Rotate button: the video's size no longer decides. */
+    private var fsUserRotated = false
+
+    /** Fullscreen overlay: touch lock (only the unlock handle takes touches) and its show-on-tap pulse. */
+    var fsLocked by mutableStateOf(false)
+    var fsTouchTick by mutableStateOf(0)
+    fun onFsTouch() { fsTouchTick++ }
+
+    /** Sets the activity orientation for page fullscreen, remembering the one to restore (guarded helper). */
+    private fun setFsOrientation(o: Int) {
+        if (orientationBeforeFs == null) orientationBeforeFs = activity.requestedOrientation
+        activity.setOrientationGuarded(o)
+    }
 
     /**
      * Page fullscreen (any site, YouTube included): a video wider than tall turns the screen to landscape
-     * (either way, following the sensor); portrait videos and Shorts keep the current orientation.
-     * The video's size may not be known at once, so it is checked again shortly after.
+     * (either way, following the sensor); portrait videos and Shorts keep the current orientation. The
+     * size is read from the page (videoWidth / videoHeight); while it is unknown a YouTube video (not a
+     * Short) is taken as landscape. Respects the "Auto-rotate fullscreen video" setting.
      */
     private fun fullscreenOrientation(tab: BrowserTab) {
         if (!settings.autoRotateFullscreen || pendingPip) return
         val wv = tab.webView ?: return
-        val js = "(function(){try{var e=document.fullscreenElement||document.webkitFullscreenElement;var v=null;" +
-            "if(e){v=e.tagName==='VIDEO'?e:e.querySelector('video');}" +
-            "if(!v||!v.videoWidth){var b=0;document.querySelectorAll('video').forEach(function(x){var r=x.getBoundingClientRect();var a=r.width*r.height*(x.paused?1:2);if(x.videoWidth&&a>b){b=a;v=x;}});}" +
-            "return v&&v.videoWidth?v.videoWidth+'x'+v.videoHeight:'';}catch(x){return '';}})()"
+        val land = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val ytWide = isYouTubeTab(tab) && (tab.url ?: "").contains("/shorts/").not()
+        if (ytWide) setFsOrientation(land)
         var tries = 0
         fun check() {
-            if (customView == null || tab.webView !== wv) return
-            wv.evalJs(js) { r -> CrashLog.guard("fullscreenOrientation") {
+            if (customView == null || tab.webView !== wv || fsUserRotated) return
+            wv.evalJs(Scripts153.FULLSCREEN_VIDEO_SIZE) { r -> CrashLog.guard("fullscreenOrientation") {
+                if (customView == null || fsUserRotated) return@guard
                 val m = Regex("(\\d+)x(\\d+)").find(r ?: "")
-                if (m == null) { if (++tries < 5) main.postDelayed({ check() }, 400L * tries); return@evalJs }
+                if (m == null) { if (++tries < 5) main.postDelayed({ check() }, 400L * tries); return@guard }
                 val w = m.groupValues[1].toInt(); val h = m.groupValues[2].toInt()
-                if (customView == null || w <= 0 || h <= 0) return@evalJs
-                if (w > h * 1.05f) {
-                    // Some OEM builds / Android 8.0 throw here (e.g. "Only fullscreen opaque activities can request orientation").
-                    runCatching {
-                        if (orientationBeforeFs == null) orientationBeforeFs = activity.requestedOrientation
-                        activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    }.onFailure { CrashLog.caught("fullscreenOrientation", it) }
-                } }
-            }
+                if (w <= 0 || h <= 0) return@guard
+                when {
+                    w > h * 1.05f -> setFsOrientation(land)
+                    // A portrait video that we turned to landscape by default: back to the user's orientation.
+                    h > w * 1.05f && orientationBeforeFs != null -> activity.setOrientationGuarded(orientationBeforeFs!!)
+                }
+            } }
         }
         check()
+    }
+
+    /** Overlay Rotate: turns a fullscreen video between landscape and portrait (restored on exit). */
+    fun fsRotate() {
+        if (customView == null) return
+        fsUserRotated = true
+        val landNow = activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        setFsOrientation(if (landNow) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
     }
 
     fun exitFullscreen() {
         customView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
-        orientationBeforeFs?.let { o -> runCatching { activity.requestedOrientation = o } }
+        fsLocked = false
+        fsUserRotated = false
+        orientationBeforeFs?.let { o -> activity.setOrientationGuarded(o) }
         orientationBeforeFs = null
         activity.setFullscreen(false)
     }

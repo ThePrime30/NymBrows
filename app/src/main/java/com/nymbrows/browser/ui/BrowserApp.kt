@@ -102,7 +102,7 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
 
     BackHandler(enabled = true) {
         when {
-            c.customView != null -> c.exitFullscreen()
+            c.customView != null -> if (c.fsLocked) c.onFsTouch() else c.exitFullscreen()
             c.selectionTr != null -> c.selectionTr = null
             c.qualitySheetPlaylist != null -> c.qualitySheetPlaylist = null
             c.downloadOffer != null -> c.downloadOffer = null
@@ -296,7 +296,15 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
         // fullscreen video
         c.customView?.let { v ->
             AndroidView(
-                factory = { ctx -> FrameLayout(ctx).apply { setBackgroundColor(android.graphics.Color.BLACK) } },
+                factory = { ctx ->
+                    // Every touch on the video shows our overlay; while locked, touches never reach the video.
+                    object : FrameLayout(ctx) {
+                        override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+                            if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) c.onFsTouch()
+                            return if (c.fsLocked) true else super.dispatchTouchEvent(ev)
+                        }
+                    }.apply { setBackgroundColor(android.graphics.Color.BLACK) }
+                },
                 update = { fl ->
                     if (v.parent !== fl) {
                         (v.parent as? ViewGroup)?.removeView(v)
@@ -306,6 +314,7 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
                 },
                 modifier = Modifier.fillMaxSize(),
             )
+            FullscreenOverlay(c)
         }
 
         Dialogs(c, app)

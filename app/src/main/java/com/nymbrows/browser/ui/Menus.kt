@@ -230,11 +230,11 @@ fun Dialogs(c: BrowserController, app: NymApp) {
                     }
                     m.video?.let { v ->
                         val yt = c.isYouTubeTab(tab)
-                        CtxItem(Icons.Rounded.Fullscreen, "Play in NymBrows player") { dismiss(); tab?.playingVideo = tab?.playingVideo ?: v; c.videoToPlayer(pip = false) }
-                        if (pipAvailable) CtxItem(Icons.Rounded.PictureInPictureAlt, "Floating video") { dismiss(); tab?.playingVideo = tab?.playingVideo ?: v; c.videoToPlayer(pip = true) }
+                        CtxItem(Icons.Rounded.Fullscreen, "Play in NymBrows player") { dismiss(); c.videoToPlayer(pip = false, target = v) }
+                        if (pipAvailable) CtxItem(Icons.Rounded.PictureInPictureAlt, "Floating video") { dismiss(); c.videoToPlayer(pip = true, target = v) }
                         if (!yt) {
-                            CtxItem(Icons.Rounded.Download, "Download video") { dismiss(); tab?.playingVideo = tab?.playingVideo ?: v; c.openQualitySheet(false) }
-                            CtxItem(Icons.Rounded.LibraryAdd, "Save to Playlist") { dismiss(); tab?.playingVideo = tab?.playingVideo ?: v; c.openQualitySheet(true) }
+                            CtxItem(Icons.Rounded.Download, "Download video") { dismiss(); c.openQualitySheet(false, target = v) }
+                            CtxItem(Icons.Rounded.LibraryAdd, "Save to Playlist") { dismiss(); c.openQualitySheet(true, target = v) }
                         }
                         if (v.src.startsWith("http")) CtxItem(Icons.Rounded.ContentCopy, "Copy video link") { c.copy(v.src); dismiss() }
                     }

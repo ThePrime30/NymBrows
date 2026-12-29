@@ -237,6 +237,16 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         const val EXTRA_FROM_APP = "com.nymbrows.browser.FROM_APP"
     }
 
+    /**
+     * Guarded orientation change: some OEM builds / Android 8.0 throw here ("Only fullscreen opaque
+     * activities can request orientation"); the error is logged and the screen simply keeps its orientation.
+     */
+    fun setOrientationGuarded(o: Int): Boolean = com.nymbrows.browser.core.CrashLog.guard("setOrientation", false) {
+        if (isFinishing || isDestroyed) return@guard false
+        runCatching { if (requestedOrientation != o) requestedOrientation = o; true }
+            .getOrElse { com.nymbrows.browser.core.CrashLog.caught("setOrientation", it); false }
+    }
+
     fun enterPip() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             controller.show("Picture-in-picture isn't supported on this device"); return

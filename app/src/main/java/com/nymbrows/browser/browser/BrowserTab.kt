@@ -26,6 +26,8 @@ data class VideoInfo(
     val src: String, val time: Double, val duration: Double, val width: Int, val height: Int, val title: String, val page: String,
     /** For MSE players (blob: src): the video-only and audio-only files feeding this element, when known. */
     val videoUrl: String = "", val audioUrl: String = "",
+    /** Index of the element in document.querySelectorAll('video') when it was measured (long-press), -1 = unknown. */
+    val index: Int = -1,
 )
 
 /** A request the shield blocked on this page. */
