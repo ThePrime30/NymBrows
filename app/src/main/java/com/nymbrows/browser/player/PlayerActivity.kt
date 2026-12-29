@@ -228,8 +228,9 @@ class PlayerActivity : ComponentActivity() {
                         this@PlayerActivity.vSize = v
                         if (!orientationDecided && v.width > 0 && v.height > 0) {
                             orientationDecided = true
-                            requestedOrientation = if (v.width * v.pixelWidthHeightRatio >= v.height)
-                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                            // Android 8.0 / some OEM builds can throw here; never let that end playback.
+                            runCatching { requestedOrientation = if (v.width * v.pixelWidthHeightRatio >= v.height)
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT }
                         }
                         updatePipParams()
                     }
@@ -759,13 +760,13 @@ class PlayerActivity : ComponentActivity() {
                             CtlIcon(Icons.Rounded.Lock, "Lock touch") { locked = true; showControls = false; toast = "Touch locked" }
                             CtlIcon(Icons.Rounded.ScreenRotation, "Rotate") {
                                 val land = act.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-                                act.requestedOrientation = if (land) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                runCatching { act.requestedOrientation = if (land) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
                                 orientLocked = false; interaction++
                             }
                             CtlIcon(if (orientLocked) Icons.Rounded.ScreenLockRotation else Icons.Rounded.ScreenRotationAlt, if (orientLocked) "Unlock rotation" else "Lock rotation",
                                 tint = if (orientLocked) MaterialTheme.colorScheme.primary else Color.White) {
                                 orientLocked = !orientLocked
-                                act.requestedOrientation = if (orientLocked) ActivityInfo.SCREEN_ORIENTATION_LOCKED else ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                                runCatching { act.requestedOrientation = if (orientLocked) ActivityInfo.SCREEN_ORIENTATION_LOCKED else ActivityInfo.SCREEN_ORIENTATION_FULL_USER }
                                 toast = if (orientLocked) "Rotation locked" else "Auto-rotate"; interaction++
                             }
                             Box(Modifier.clip(RoundedCornerShape(50)).clickable {

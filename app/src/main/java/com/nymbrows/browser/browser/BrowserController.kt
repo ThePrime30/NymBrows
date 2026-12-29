@@ -110,7 +110,14 @@ data class ReaderContent(val title: String, val site: String, val html: String, 
 class BrowserController(val activity: MainActivity) {
     private val app = NymApp.get(activity)
     val settings = app.settings
-    private val main = Handler(Looper.getMainLooper())
+    /**
+     * Main-thread handler for everything this controller posts (page-load follow-ups, renderer recovery, bridge
+     * results). Every runnable is guarded: a quirk of an old WebView or an OEM build in a delayed step is logged
+     * and skipped instead of ending the app.
+     */
+    private val main = object : Handler(Looper.getMainLooper()) {
+        override fun dispatchMessage(msg: android.os.Message) { CrashLog.guard("main.post") { super.dispatchMessage(msg) } }
+    }
 
     val tabs = mutableStateListOf<BrowserTab>()
     var currentId by mutableStateOf(-1L)
@@ -478,23 +485,28 @@ class BrowserController(val activity: MainActivity) {
         tab.scriptHandlers.forEach { runCatching { it.remove() } }
         tab.scriptHandlers.clear()
         if (!docStartSupported) return
+        // Each script is registered on its own: one refused by an older WebView never drops the others.
+        fun add(script: String, rules: Set<String>) {
+            runCatching { WebViewCompat.addDocumentStartJavaScript(wv, script, rules) }
+                .onSuccess { tab.scriptHandlers.add(it) }.onFailure { CrashLog.caught("addDocumentStartJavaScript", it) }
+        }
         runCatching {
             // Every injected script is wrapped in a guard so it never runs on sign-in pages (Google, X, Facebook, Apple…).
             val g = AuthHosts::guard
-            if (settings.doNotTrack) tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts.DNT), setOf("*")))
-            tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts153.VIDEO_WATCH), setOf("*")))
+            if (settings.doNotTrack) add(g(Scripts.DNT), setOf("*"))
+            add(g(Scripts153.VIDEO_WATCH), setOf("*"))
             if (settings.fingerprintProtection)
-                tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts14.fingerprint(settings.shieldDisabledHosts)), setOf("*")))
-            tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, Scripts.YOUTUBE_SUPPORT,
-                setOf("https://youtube.com", "https://*.youtube.com")))
+                add(g(Scripts14.fingerprint(settings.shieldDisabledHosts)), setOf("*"))
+            add(Scripts.YOUTUBE_SUPPORT,
+                setOf("https://youtube.com", "https://*.youtube.com"))
             // Never resume a YouTube video the user paused (v1.5.3).
-            tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, Scripts153.YT_PAUSE_GUARD,
-                setOf("https://youtube.com", "https://*.youtube.com")))
+            add(Scripts153.YT_PAUSE_GUARD,
+                setOf("https://youtube.com", "https://*.youtube.com"))
             if (settings.adBlock && settings.aggressiveBlocking) {
-                if (ytShieldOn()) tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, Scripts.YOUTUBE_ADBLOCK,
-                    setOf("https://youtube.com", "https://*.youtube.com")))
-                tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*")))
-                tab.scriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(wv, g(videoAdSkipScript()), setOf("*")))
+                if (ytShieldOn()) add(Scripts.YOUTUBE_ADBLOCK,
+                    setOf("https://youtube.com", "https://*.youtube.com"))
+                add(g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*"))
+                add(g(videoAdSkipScript()), setOf("*"))
             }
         }
     }
@@ -724,7 +736,7 @@ class BrowserController(val activity: MainActivity) {
     private fun afterLoadTranslate(tab: BrowserTab, view: WebView) {
         if (!settings.javaScript) return
         if (AuthHosts.isTrusted(view.url)) return
-        view.evaluateJavascript("(document.documentElement.lang||'')") { r ->
+        view.evaluateJavascript("(document.documentElement.lang||'')") { r -> CrashLog.guard("afterLoadTranslate") {
             val lang = runCatching { JSONArray("[$r]").getString(0) }.getOrDefault("").trim().lowercase().substringBefore('_').ifBlank { null }
             tab.pageLang = lang?.let { if (it.startsWith("zh")) (if (it.contains("tw") || it.contains("hant") || it.contains("hk")) "zh-TW" else "zh") else it.substringBefore('-') }
             if (tab.trPhase != TrPhase.NONE) return@evaluateJavascript
@@ -733,7 +745,7 @@ class BrowserController(val activity: MainActivity) {
             val target = settings.translateTarget
             val auto = settings.translateAutoSites.any { host == it || host.endsWith(".$it") } ||
                 (tab.pageLang != null && !sameLang(tab.pageLang, target) && tab.pageLang in settings.translateAutoLangs)
-            if (auto && !sameLang(tab.pageLang, target)) translatePage(tab, target)
+            if (auto && !sameLang(tab.pageLang, target)) translatePage(tab, target) }
         }
     }
 
@@ -893,7 +905,8 @@ class BrowserController(val activity: MainActivity) {
 
     /** Download shown in the floating media bar (one at a time; the newest wins). */
     var barDownload by mutableStateOf<BarDownload?>(null)
-    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate +
+        kotlinx.coroutines.CoroutineExceptionHandler { _, e -> CrashLog.caught("uiScope", e) })
     private val probeLimit = Semaphore(2)
     private var barJob: Job? = null
 
@@ -1364,7 +1377,7 @@ class BrowserController(val activity: MainActivity) {
             if (AuthHosts.isGoogleSignIn(url)) checkGoogleBlocked(tab, view)
             if (settings.mediaDetection) view.evaluateJavascript(Scripts.MEDIA_SCAN, null)
             if (!tab.incognito && !tab.showHome) app.history.record(view.title ?: tab.title, url)
-            if (!tab.incognito) CookieManager.getInstance().flush()
+            if (!tab.incognito) runCatching { CookieManager.getInstance().flush() }
             if (tab.id == currentId) saveSession()
         }
 
@@ -1625,15 +1638,18 @@ class BrowserController(val activity: MainActivity) {
         var tries = 0
         fun check() {
             if (customView == null || tab.webView !== wv) return
-            wv.evaluateJavascript(js) { r ->
+            wv.evaluateJavascript(js) { r -> CrashLog.guard("fullscreenOrientation") {
                 val m = Regex("(\\d+)x(\\d+)").find(r ?: "")
                 if (m == null) { if (++tries < 5) main.postDelayed({ check() }, 400L * tries); return@evaluateJavascript }
                 val w = m.groupValues[1].toInt(); val h = m.groupValues[2].toInt()
                 if (customView == null || w <= 0 || h <= 0) return@evaluateJavascript
                 if (w > h * 1.05f) {
-                    if (orientationBeforeFs == null) orientationBeforeFs = activity.requestedOrientation
-                    activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                }
+                    // Some OEM builds / Android 8.0 throw here (e.g. "Only fullscreen opaque activities can request orientation").
+                    runCatching {
+                        if (orientationBeforeFs == null) orientationBeforeFs = activity.requestedOrientation
+                        activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }.onFailure { CrashLog.caught("fullscreenOrientation", it) }
+                } }
             }
         }
         check()
@@ -1643,7 +1659,7 @@ class BrowserController(val activity: MainActivity) {
         customView = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
-        orientationBeforeFs?.let { activity.requestedOrientation = it }
+        orientationBeforeFs?.let { o -> runCatching { activity.requestedOrientation = o } }
         orientationBeforeFs = null
         activity.setFullscreen(false)
     }
@@ -1651,7 +1667,7 @@ class BrowserController(val activity: MainActivity) {
     fun onPause() {
         current?.captureThumbnail()
         saveSession()
-        CookieManager.getInstance().flush()
+        runCatching { CookieManager.getInstance().flush() }
     }
 
     fun onDestroy() {
@@ -1669,8 +1685,8 @@ class BrowserController(val activity: MainActivity) {
 
     private fun checkGoogleBlocked(tab: BrowserTab, view: WebView) {
         if (!AuthHosts.isGoogleSignIn(view.url)) return
-        view.evaluateJavascript("(function(){var t=(document.body&&document.body.innerText)||'';return /may not be secure|disallowed_useragent/i.test(t);})()") { r ->
-            if (r == "true") tab.googleBlocked = true
+        view.evaluateJavascript("(function(){var t=(document.body&&document.body.innerText)||'';return /may not be secure|disallowed_useragent/i.test(t);})()") { r -> CrashLog.guard("checkGoogleBlocked") {
+            if (r == "true") tab.googleBlocked = true }
         }
     }
 
