@@ -88,6 +88,7 @@ import com.nymbrows.browser.core.MediaReps
 import com.nymbrows.browser.core.OfferBuilder
 import com.nymbrows.browser.core.ResolvedStream
 import com.nymbrows.browser.core.Scripts153
+import com.nymbrows.browser.core.YouTubeAds
 import com.nymbrows.browser.core.CrashLog
 import com.nymbrows.browser.core.Breadcrumbs as Crumb
 import com.nymbrows.browser.core.SafeMode
@@ -537,6 +538,9 @@ class BrowserController(val activity: MainActivity) {
         show(if (h in ex) "Pure black off on $h" else "Pure black on for $h")
     }
 
+    /** YouTube's shield (ads) is on unless youtube.com is in the shield panel's off list. */
+    private fun ytShieldOn() = settings.shieldDisabledHosts.none { it == "youtube.com" || it.endsWith(".youtube.com") || it == "youtube-nocookie.com" || it.endsWith(".youtube-nocookie.com") }
+
     /** Document-start scripts (androidx.webkit); off in WebView compatibility mode (evaluateJavascript fallback). */
     private val docStartSupported: Boolean by lazy { WebCompat.feature(WebViewFeature.DOCUMENT_START_SCRIPT) }
 
@@ -579,8 +583,10 @@ class BrowserController(val activity: MainActivity) {
             // Hide YouTube's "Open app" prompts (v1.5.3).
             add(Scripts153.YT_OPEN_APP_HIDE,
                 setOf("https://youtube.com", "https://*.youtube.com"))
-            // YouTube: no ad scriptlet any more (it rewrote the player's data and sped up / skipped its ads, and
-            // YouTube's player then failed mid-video). Only the "Open app" prompt is hidden there.
+            // YouTube ads (1.5.3, versionCode 14): uBlock-style json-prune of YouTube's own data plus ad-slot CSS
+            // (YouTubeAds). Nothing on the network is blocked there and the player is never sped up or seeked.
+            if (settings.adBlock && settings.aggressiveBlocking && ytShieldOn())
+                add(YouTubeAds.SCRIPTLET, YT_AD_ORIGINS)
             if (settings.adBlock && settings.aggressiveBlocking) add(g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*"))
             // Pre-roll video-ad skipping runs with plain ad blocking (v1.5.3 fixes); per-site off list inside.
             if (settings.adBlock) add(g(videoAdSkipScript()), setOf("*"))
@@ -598,6 +604,7 @@ class BrowserController(val activity: MainActivity) {
         if (settings.doNotTrack) view.evalJs(Scripts.DNT, null)
         view.evalJs(Scripts153.VIDEO_WATCH, null)
         tab.pageHost?.let { h -> if (isYouTube(h)) { view.evalJs(Scripts.YOUTUBE_SUPPORT, null); view.evalJs(Scripts153.YT_PAUSE_GUARD, null); view.evalJs(Scripts153.YT_OPEN_APP_HIDE, null) } }
+        tab.pageHost?.let { h -> if ((isYouTube(h) || h.endsWith("youtube-nocookie.com")) && tab.shieldOn && settings.adBlock && settings.aggressiveBlocking && ytShieldOn()) view.evalJs(YouTubeAds.SCRIPTLET, null) }
         Crumb.add("inject fallback scripts on ${tab.pageHost}")
         if (settings.fingerprintProtection && tab.pageHost?.let { isYouTube(it) } != true) view.evalJs(Scripts14.fingerprint(fingerprintOffHosts()), null)
         if (!tab.shieldOn || !settings.adBlock) return
@@ -1850,6 +1857,11 @@ class BrowserController(val activity: MainActivity) {
         orientationBeforeFs?.let { o -> activity.setOrientationGuarded(o) }
         orientationBeforeFs = null
         activity.setFullscreen(false)
+        // YouTube re-decides its pinned (sticky) player on resize; after fullscreen it can decide while the
+        // player still has its fullscreen size. Ask the page's keeper to re-check once the layout settled.
+        current?.let { t -> if (t.pageHost?.let { isYouTube(it) } == true) t.webView?.let { wv ->
+            for (d in longArrayOf(700, 1800)) main.postDelayed({ if (t.webView === wv && !wv.destroyed && customView == null) wv.evalJs(YT_STICKY_NUDGE, null) }, d)
+        } }
     }
 
     fun onPause() {
@@ -1891,6 +1903,9 @@ class BrowserController(val activity: MainActivity) {
         /** Hosts YouTube's player loads from: never blocked (1.5.3, versionCode 13). */
         val YT_REQUEST_HOST = Regex("^https?://([a-z0-9-]+\\.)*(youtube\\.com|youtube-nocookie\\.com|googlevideo\\.com|ytimg\\.com|youtubei\\.googleapis\\.com)(:\\d+)?(/|$)", RegexOption.IGNORE_CASE)
         val YT_HOSTS = setOf("youtube.com", "youtube-nocookie.com", "youtu.be")
+        /** Frames the YouTube ad scriptlet runs in (versionCode 14). */
+        val YT_AD_ORIGINS = setOf("https://youtube.com", "https://*.youtube.com", "https://youtube-nocookie.com", "https://*.youtube-nocookie.com")
+        private const val YT_STICKY_NUDGE = "window.__nymYTSticky&&window.__nymYTSticky();"
         fun isHeavyApp(host: String) = isYouTube(host) || host == "instagram.com" || host.endsWith(".instagram.com") ||
             host == "facebook.com" || host.endsWith(".facebook.com") || host.endsWith(".fb.com")
         private val EXCLUDED_MEDIA = com.nymbrows.browser.core.MediaPairing.EXCLUDED

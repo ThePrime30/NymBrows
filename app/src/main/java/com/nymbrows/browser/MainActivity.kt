@@ -28,6 +28,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.nymbrows.browser.browser.BrowserController
 import com.nymbrows.browser.ui.BrowserApp
 import com.nymbrows.browser.ui.NymTheme
+import com.nymbrows.browser.core.LocalDocs
+import com.nymbrows.browser.core.CrashLog
 import com.nymbrows.browser.core.Breadcrumbs as Crumb
 
 class MainActivity : androidx.fragment.app.FragmentActivity() {
@@ -198,7 +200,26 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     private fun handleSpecialIntent(i: Intent?): Boolean {
         if (i?.action == com.nymbrows.browser.download.DownloadService.ACTION_SHOW_DOWNLOADS) { controller.pendingScreen = "DOWNLOADS"; return true }
+        // A local HTML / XHTML document (file manager, mail attachment…): opened from a private copy.
+        if (i?.action == Intent.ACTION_VIEW && LocalDocs.isLocal(i.data)) { openLocalDocument(i.data!!); return true }
         return false
+    }
+
+    /**
+     * Copies a local HTML document (content:// or file://) into NymBrows' own storage and opens it in a
+     * new tab through NymBrows' FileProvider, so the tab still loads after the sending app's temporary read
+     * permission is gone (and after a restart). The copy runs off the main thread; the newest 20 are kept.
+     */
+    private fun openLocalDocument(uri: Uri) {
+        val ctx = applicationContext
+        Thread {
+            val res = runCatching { LocalDocs.copy(ctx, uri) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                res.onSuccess { u -> controller.newTab(u) }
+                    .onFailure { CrashLog.caught("openLocalDocument", it); controller.show("Couldn't open this file") }
+            }
+        }.apply { name = "nym-open-doc" }.start()
     }
 
     override fun onStop() {
@@ -216,6 +237,11 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             Intent.ACTION_WEB_SEARCH -> i.getStringExtra(android.app.SearchManager.QUERY)?.let {
                 com.nymbrows.browser.core.UrlUtil.toUrl(it, NymApp.get(this).settings)
             }
+            // 1.5.3 (versionCode 14): system / app search requests and "Search with NymBrows" in the text-selection menu.
+            Intent.ACTION_SEARCH -> runCatching { i.getStringExtra(android.app.SearchManager.QUERY) }.getOrNull()
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { com.nymbrows.browser.core.UrlUtil.toUrl(it, NymApp.get(this).settings) }
+            Intent.ACTION_PROCESS_TEXT -> runCatching { i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString() }.getOrNull()
+                ?.trim()?.take(2000)?.takeIf { it.isNotEmpty() }?.let { com.nymbrows.browser.core.UrlUtil.toUrl(it, NymApp.get(this).settings) }
             Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
                 val link = Regex("https?://\\S+").find(text)?.value
                 link ?: com.nymbrows.browser.core.UrlUtil.toUrl(text, NymApp.get(this).settings)
@@ -356,6 +382,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip = isInPictureInPictureMode
     }
+
+    /** True when NymBrows holds Android's browser role (Settings › Default apps › Browser app). */
+    fun isDefaultBrowser(): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = getSystemService(RoleManager::class.java)
+            rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER) && rm.isRoleHeld(RoleManager.ROLE_BROWSER)
+        } else {
+            val r = packageManager.resolveActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")), android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+            r?.activityInfo?.packageName == packageName
+        }
+    }.getOrDefault(false)
 
     fun requestDefaultBrowser() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

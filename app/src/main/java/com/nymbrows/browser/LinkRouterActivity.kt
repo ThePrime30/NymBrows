@@ -54,7 +54,8 @@ class LinkRouterActivity : Activity() {
 
     private fun openMain(i: Intent, fromOtherApp: Boolean) {
         val m = Intent(i).setClass(this, MainActivity::class.java)
-        m.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        // Keep the sender's read grant for a local document (content://) so NymBrows can copy it.
+        m.flags = Intent.FLAG_ACTIVITY_NEW_TASK or (i.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
         m.putExtra(MainActivity.EXTRA_FROM_APP, fromOtherApp)
         startActivity(m)
     }

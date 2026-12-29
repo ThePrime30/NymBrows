@@ -51,11 +51,54 @@ object Scripts {
     // its ads, and YouTube's player then stopped mid-video with "Something went wrong".
 
     /**
+     * Keeps m.youtube.com's player pinned at the top of a watch page while the page scrolls, as in Chrome.
+     *
+     * YouTube decides "sticky player" itself (classes sticky-player on <html> and #player-container-id; the
+     * container is then position:fixed under the top bar). For a 16:9 video it re-decides only on its own
+     * events (resize, video data, player state) and only when one of its inputs changed: the player stays
+     * pinned when the player is shorter than 60 % of the window. When that check runs while the player is
+     * still in fullscreen (WebView fullscreen ends after the window has already been resized back, and an
+     * orientation change can land before the player shrinks), the player is measured at full-screen height,
+     * YouTube turns sticky off, and nothing later turns it back on: the player then scrolls away with the
+     * page and the top of the screen shows the feed. A synthetic resize does not help (YouTube ignores
+     * unchanged inputs).
+     *
+     * This keeper applies YouTube's own rule again when the layout has settled (after fullscreen changes,
+     * resizes, orientation changes, navigation and, throttled, when a scroll starts): on a mobile-site watch
+     * page where YouTube enabled the sticky player (ytm-app.sticky-player), in portrait, outside fullscreen,
+     * with the player shorter than 60 % of the window, it restores the two classes YouTube itself toggles.
+     * It never removes them, never changes styles or sizes, and does nothing while YouTube's state already
+     * says sticky. Cost per scroll event: two class checks (at most every 250 ms).
+     */
+    val YT_STICKY_JS = """
+          (function(){try{
+            function fix(){try{
+              if(document.fullscreenElement||document.webkitFullscreenElement)return;
+              if(!/^\/watch/.test(location.pathname))return;
+              var pc=document.getElementById('player-container-id'),root=document.documentElement;if(!pc||!root)return;
+              if(pc.classList.contains('sticky-player')&&root.classList.contains('sticky-player'))return;
+              var app=document.querySelector('ytm-app');if(!app||!app.classList.contains('sticky-player'))return;
+              if(document.body&&document.body.classList.contains('page-shorts'))return;
+              var pl=document.getElementById('player');if(!pl)return;
+              var w=innerWidth,h=innerHeight;if(!w||!h||w>=h)return;
+              var ph=pl.offsetHeight;if(!ph||ph>=h*0.6)return;
+              pc.classList.add('sticky-player');root.classList.add('sticky-player');
+            }catch(e){}}
+            window.__nymYTSticky=fix;
+            var t1=0,t2=0;function later(){clearTimeout(t1);clearTimeout(t2);t1=setTimeout(fix,350);t2=setTimeout(fix,1200);}
+            ['fullscreenchange','webkitfullscreenchange'].forEach(function(e){document.addEventListener(e,later,true);});
+            ['resize','orientationchange','yt-navigate-finish','state-navigateend','pageshow'].forEach(function(e){window.addEventListener(e,later,true);});
+            var last=0;addEventListener('scroll',function(){var n=Date.now();if(n-last<250)return;last=n;fix();},{passive:true,capture:true});
+          }catch(e){}})();
+    """.trimIndent()
+
+    /**
      * YouTube support (document start, YouTube only, independent of the ad blocker):
      *  - solid header / bottom bar: YouTube's frosted-glass (translucent, backdrop-filter) top bar drew blank
      *    or see-through while scrolling in WebView; it gets the page's own opaque base colour instead;
      *  - player error watchdog: when the player shows an error ("Something went wrong") the app is told once
-     *    per video, and reloads the page once.
+     *    per video, and reloads the page once;
+     *  - sticky player keeper (1.5.3, versionCode 14), see [YT_STICKY_JS].
      */
     val YOUTUBE_SUPPORT = """
         (function(){try{
@@ -64,7 +107,8 @@ object Scripts {
             '#masthead-container,ytd-masthead,#masthead #background,#frosted-glass,tp-yt-app-header #background{'+
             'background-color:var(--yt-spec-base-background,#0f0f0f)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;opacity:1!important}'+
             '#frosted-glass{display:none!important}';
-          function style(){if(document.getElementById('__nym_yts'))return;var s=document.createElement('style');s.id='__nym_yts';s.textContent=CSS;(document.head||document.documentElement).appendChild(s);}
+          // No <html> element can exist yet at document start: never let that stop the rest of this script.
+          function style(){try{if(document.getElementById('__nym_yts'))return;var r=document.documentElement;if(!r)return;var s=document.createElement('style');s.id='__nym_yts';s.textContent=CSS;(document.head||r).appendChild(s);}catch(e){}}
           style();document.addEventListener('DOMContentLoaded',style);
           var sent='',seen=0;
           function check(){try{
@@ -80,6 +124,7 @@ object Scripts {
             if(window.NymBridge&&NymBridge.onPlayerError)NymBridge.onPlayerError(t);
           }catch(x){}}
           setInterval(check,1500);
+          $YT_STICKY_JS
         }catch(e){}})();
     """.trimIndent()
 

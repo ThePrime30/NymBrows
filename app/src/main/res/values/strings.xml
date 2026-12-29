@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">NymBrows</string>
+    <string name="process_text_label">Search with NymBrows</string>
 </resources>

@@ -2,8 +2,36 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
-## [1.5.3] - 2026-12-29 (versionCode 13; replaces versionCode 12) - WebView compatibility
-### Fixed
+## [1.5.3] - 2026-12-29 (versionCode 14; replaces versionCode 13) - WebView compatibility
+### Fixed (versionCode 14)
+- YouTube player no longer disappears when you scroll a watch page: m.youtube.com pins its player at the top only
+  while its own check says the player is shorter than 60 % of the window, and it re-checks only when one of its
+  inputs changes. When that check ran while the player still had its fullscreen size (leaving fullscreen in the
+  WebView, or the screen turning back from landscape), YouTube unpinned the player and never pinned it again, so
+  it scrolled away and the top of the screen showed the feed. NymBrows now re-applies YouTube's own rule once the
+  layout has settled (after fullscreen, resize, rotation, navigation, and when a scroll starts): on a portrait
+  watch page with the sticky player enabled, outside fullscreen, it restores YouTube's own "sticky-player" state.
+  It never changes sizes or styles, and in landscape the player still scrolls with the page as in Chrome. The
+  YouTube support script also can no longer stop early when it runs before the page has an <html> element.
+- YouTube ads are blocked again, the way uBlock Origin does it, without touching playback: ad data is removed
+  from YouTube's own responses before the page and player read them (JSON.parse, fetch json/text and XHR
+  responses of youtubei player / next / browse / search / reel requests, and the initial page data): adPlacements,
+  playerAds, adSlots and adBreakHeartbeatParams (also inside playerResponse), and promoted / ad-slot / in-feed /
+  statement-banner / search-ad renderers in feeds, watch-next lists and search. A response without ads is
+  returned exactly as received; a pruned one stays valid JSON (YouTube's ")]}'" prefix kept), and no body is
+  ever emptied. Leftover ad slots are hidden with ad-only CSS that can never match the player or its container.
+  Nothing is blocked on the network on YouTube (youtubei, googlevideo, ytimg and ad requests all pass), there
+  are no speed-ups, no seeking and no play() calls; the only fallback is pressing YouTube's own Skip button
+  when the player is in its ad state. Runs with "Aggressive blocking" (on by default) and respects the YouTube
+  shield switch. Ad blocking on all other sites is unchanged.
+- Android treats NymBrows as a full browser: besides http/https links, the default-browser role and the Custom
+  Tabs service (already there), it now also opens web links sent with a MIME type (text/html, text/plain,
+  application/xhtml+xml), local HTML / XHTML documents from file managers and other apps (copied into
+  NymBrows' private storage and opened from there), system search requests (ACTION_SEARCH) and "Search with
+  NymBrows" in the text-selection menu (PROCESS_TEXT). Settings › General › Set as default browser now says when
+  NymBrows already is the default browser.
+
+### Fixed (versionCode 13)
 - Startup crash loop (screen jumping, then the app closing within seconds of start, every start, on HyperOS /
   Android 16): the refresh rate is now asked for once per window and only when the choice changes (it was
   re-applied on every resume, and on screens that list several modes at the same rate it could pick a different

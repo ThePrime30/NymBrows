@@ -2,6 +2,7 @@
 
 package com.nymbrows.browser.ui
 
+import androidx.lifecycle.compose.currentStateAsState
 import android.os.Build
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -337,7 +338,10 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
 
             Section("General", Icons.Rounded.Tune) {
                 SwitchRow("Restore tabs on start", null, s.restoreTabs) { s.restoreTabs = it; c.saveSession() }
-                ClickRow("Set as default browser", "Open links from other apps in NymBrows") { c.activity.requestDefaultBrowser() }
+                // Re-checked whenever the screen resumes (e.g. after Android's "Default browser" dialog).
+                val life by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+                val isDefault = remember(life) { c.activity.isDefaultBrowser() }
+                ClickRow("Set as default browser", if (isDefault) "NymBrows is your default browser" else "Open links from other apps in NymBrows") { c.activity.requestDefaultBrowser() }
             }
 
             Section("About", Icons.Rounded.Info) {
