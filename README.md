@@ -166,7 +166,7 @@ _Screenshots coming soon._
 ## Install
 
 1. Open the [latest release](https://github.com/ThePrime30/NymBrows/releases/latest) on GitHub.
-2. Under **Assets**, download `NymBrows-v1.5.4.apk`.
+2. Under **Assets**, download `NymBrows-v1.5.3.apk`.
 3. Open the file on your phone. If Android asks, allow your browser or file manager to install apps.
 4. Open NymBrows. Later versions arrive through the built-in update checker.
 
