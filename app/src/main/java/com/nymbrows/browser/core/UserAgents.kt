@@ -9,7 +9,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
 /**
- * User-agent policy (v1.5.2).
+ * User-agent policy (v1.5.2; default changed in v1.5.3: clean Chrome Mobile UA, see [profileFor]).
  *
  * Every page gets the engine's real, native Android WebView user agent and its untouched Client Hints
  * (Sec-CH-UA, navigator.userAgentData). The UA string, the brands and the versions therefore always
@@ -72,12 +72,14 @@ object UserAgents {
     /** Pure policy (unit-tested): which UA profile a URL gets. */
     fun profileFor(url: String?, desktop: Boolean): Profile = when {
         desktop -> Profile.DESKTOP
-        AuthHosts.isGoogleSignIn(url) -> Profile.CHROME
-        else -> Profile.NATIVE
+        // v1.5.3: every page gets a clean Chrome Mobile UA (no "; wv", no "Version/4.0") with matching Chrome
+        // Client Hints and the WebView's real Chrome major version, so sites such as YouTube see a normal
+        // browser instead of an in-app WebView (which got "Open app" prompts).
+        else -> Profile.CHROME
     }
 
-    /** UA string for downloads / probes / the player: the native one (matches what the page itself sent). */
-    fun mobile(ctx: Context): String = native(ctx)
+    /** UA string for downloads / probes / the player: the default page UA (matches what the page itself sent). */
+    fun mobile(ctx: Context): String = forProfile(ctx, Profile.CHROME)
     fun desktop(ctx: Context): String = build(versions(ctx).first, true)
     fun forProfile(ctx: Context, p: Profile): String = when (p) {
         Profile.NATIVE -> native(ctx)
@@ -85,9 +87,9 @@ object UserAgents {
         Profile.DESKTOP -> build(versions(ctx).first, true)
     }
 
-    /** Back-compat entry point: native UA (or desktop when asked). */
+    /** Back-compat entry point: default Chrome Mobile UA (or desktop when asked). */
     fun apply(ctx: Context, s: WebSettings, desktop: Boolean) {
-        applyProfile(ctx, s, if (desktop) Profile.DESKTOP else Profile.NATIVE)
+        applyProfile(ctx, s, if (desktop) Profile.DESKTOP else Profile.CHROME)
     }
 
     /**

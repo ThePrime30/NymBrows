@@ -16,6 +16,10 @@ All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `
 - Crash hardening: WebView callbacks, page-bridge calls, saved settings and startup steps are guarded, a crashed
   page renderer is handled instead of taking the whole app down, and a page that keeps crashing is not reloaded
   in a loop.
+- YouTube sees a normal browser: the default user agent is a clean Chrome Mobile UA (no "; wv", no
+  "Version/4.0") with the WebView's Chrome major version and matching Client Hints, X-Requested-With is sent to no
+  site, YouTube's "Open app" / "Open in YouTube app" prompts are hidden, and an intent:// or vnd.youtube: jump that
+  YouTube triggers without a tap is never followed.
 - Strict video targeting: Download, Save to Playlist, Float and Fullscreen use only the video you tapped or the
   one clearly on screen. When two videos are equally visible, or a stream can't be matched to the video for sure,
   NymBrows says it couldn't detect the video instead of guessing.

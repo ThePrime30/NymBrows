@@ -7,10 +7,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class UserAgentPolicyTest {
-    @Test fun nativeEverywhereExceptGoogleSignIn() {
-        assertEquals(UserAgents.Profile.NATIVE, UserAgents.profileFor("https://m.youtube.com/watch?v=abc", false))
-        assertEquals(UserAgents.Profile.NATIVE, UserAgents.profileFor("https://github.com/login", false))
-        assertEquals(UserAgents.Profile.NATIVE, UserAgents.profileFor("https://www.instagram.com/", false))
+    @Test fun chromeMobileByDefault() {
+        // v1.5.3: a clean Chrome Mobile UA everywhere (YouTube must see a normal browser).
+        assertEquals(UserAgents.Profile.CHROME, UserAgents.profileFor("https://m.youtube.com/watch?v=abc", false))
+        assertEquals(UserAgents.Profile.CHROME, UserAgents.profileFor("https://github.com/login", false))
+        assertEquals(UserAgents.Profile.CHROME, UserAgents.profileFor("https://www.instagram.com/", false))
         assertEquals(UserAgents.Profile.CHROME, UserAgents.profileFor("https://accounts.google.com/v3/signin/identifier", false))
         assertEquals(UserAgents.Profile.DESKTOP, UserAgents.profileFor("https://m.youtube.com/", true))
     }

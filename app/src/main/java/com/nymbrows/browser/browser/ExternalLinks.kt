@@ -32,6 +32,34 @@ object ExternalLinks {
     fun packageOf(intentUrl: String): String? =
         intentUrl.substringAfter("#Intent;", "").split(';').firstOrNull { it.startsWith("package=") }?.substringAfter('=')?.ifBlank { null }
 
+    private val YT_APP_SCHEMES = setOf("vnd.youtube", "vnd.youtube.launch", "youtube")
+
+    /** An app link into the YouTube app: vnd.youtube:, youtube://, or an intent:// aimed at the YouTube app. */
+    fun isYouTubeAppLink(url: String?): Boolean {
+        val u = url?.trim() ?: return false
+        val scheme = u.substringBefore(':', "").lowercase()
+        if (scheme in YT_APP_SCHEMES) return true
+        if (scheme != "intent") return false
+        val frag = u.substringAfter("#Intent;", "").lowercase()
+        return packageOf(u) == "com.google.android.youtube" ||
+            frag.split(';').any { it == "scheme=vnd.youtube" || it == "scheme=vnd.youtube.launch" || it == "scheme=youtube" } ||
+            u.lowercase().startsWith("intent://www.youtube.com") || u.lowercase().startsWith("intent://m.youtube.com") ||
+            u.lowercase().startsWith("intent://youtube.com") || u.lowercase().startsWith("intent://youtu.be")
+    }
+
+    /**
+     * Pure policy (unit-tested): an intent:// / vnd.youtube: link that a YouTube page ([pageHost]) triggers by
+     * itself, without a user tap, is never followed (YouTube's "open in app" redirect). A tapped link still opens.
+     */
+    fun blocksAutoAppLink(pageHost: String?, url: String?, userTap: Boolean): Boolean {
+        if (userTap) return false
+        val h = pageHost?.lowercase()?.removePrefix("www.") ?: return false
+        val yt = h == "youtube.com" || h.endsWith(".youtube.com") || h == "youtu.be"
+        if (!yt) return false
+        val scheme = url?.substringBefore(':', "")?.lowercase() ?: return false
+        return scheme == "intent" || scheme in YT_APP_SCHEMES || isYouTubeAppLink(url)
+    }
+
     fun isExternalScheme(url: String?): Boolean {
         val s = url?.substringBefore(':', "")?.lowercase() ?: return false
         return s.isNotEmpty() && s !in WEB_SCHEMES && Regex("^[a-z][a-z0-9+.-]*$").matches(s)

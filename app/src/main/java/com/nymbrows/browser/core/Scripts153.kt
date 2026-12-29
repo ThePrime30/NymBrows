@@ -293,4 +293,30 @@ object Scripts153 {
               this.__nymUP=null;}}catch(e){}return pl.apply(this,arguments);};
         }catch(e){}})();
     """.trimIndent()
+
+    /** CSS selectors of YouTube's "Open app" / "Open in YouTube app" prompts (mobile site). */
+    val YT_OPEN_APP_SELECTORS = listOf(
+        "ytm-app-promo-renderer", "ytm-mealbar-promo-renderer", ".mealbar-promo-renderer",
+        "ytm-open-app-banner-renderer", ".open-app-button", "ytm-button-renderer.open-app-button",
+        ".ytm-open-app-button", "a[href^='intent:']", "a[href^='vnd.youtube']",
+    )
+
+    /**
+     * Hides YouTube's "Open app" prompts (document start, YouTube only). The style element is put on the
+     * root element (there is no <head> yet at document start) and put back if the page removes it.
+     */
+    val YT_OPEN_APP_HIDE: String = run {
+        val css = YT_OPEN_APP_SELECTORS.joinToString(",") + "{display:none!important;visibility:hidden!important}"
+        """
+        (function(){try{
+          if(window.__nymYTO||window!==window.top)return;window.__nymYTO=1;
+          var css="$css";
+          function put(){try{var r=document.documentElement;if(!r)return;var s=document.getElementById('__nym_yto');
+            if(!s){s=document.createElement('style');s.id='__nym_yto';s.textContent=css;(document.head||r).appendChild(s);}}catch(e){}}
+          put();
+          try{new MutationObserver(function(){if(!document.getElementById('__nym_yto'))put();}).observe(document,{childList:true,subtree:true});}catch(e){}
+          document.addEventListener('DOMContentLoaded',put);
+        }catch(e){}})();
+        """.trimIndent()
+    }
 }

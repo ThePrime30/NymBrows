@@ -152,8 +152,8 @@ class BrowserController(val activity: MainActivity) {
     private var nextId = 1L
     private val failedHttpsHosts = HashSet<String>()
 
-    /** The engine's real WebView user agent (v1.5.2: consistent with its Client Hints): see [com.nymbrows.browser.core.UserAgents]. */
-    private val defaultUa: String by lazy { com.nymbrows.browser.core.UserAgents.native(activity) }
+    /** The default page user agent (clean Chrome Mobile, v1.5.3), also used for downloads / probes / the player. */
+    private val defaultUa: String by lazy { com.nymbrows.browser.core.UserAgents.mobile(activity) }
 
     /**
      * Sets the user agent that [url] needs on this tab's WebView (native for every site, Chrome-like on
@@ -534,6 +534,9 @@ class BrowserController(val activity: MainActivity) {
             // Never resume a YouTube video the user paused (v1.5.3).
             add(Scripts153.YT_PAUSE_GUARD,
                 setOf("https://youtube.com", "https://*.youtube.com"))
+            // Hide YouTube's "Open app" prompts (v1.5.3).
+            add(Scripts153.YT_OPEN_APP_HIDE,
+                setOf("https://youtube.com", "https://*.youtube.com"))
             if (settings.adBlock && settings.aggressiveBlocking) {
                 if (ytShieldOn()) add(Scripts.YOUTUBE_ADBLOCK,
                     setOf("https://youtube.com", "https://*.youtube.com"))
@@ -554,7 +557,7 @@ class BrowserController(val activity: MainActivity) {
         if (!settings.javaScript || AuthHosts.isTrusted(tab.pageUrl)) return
         if (settings.doNotTrack) view.evalJs(Scripts.DNT, null)
         view.evalJs(Scripts153.VIDEO_WATCH, null)
-        tab.pageHost?.let { h -> if (isYouTube(h)) { view.evalJs(Scripts.YOUTUBE_SUPPORT, null); view.evalJs(Scripts153.YT_PAUSE_GUARD, null) } }
+        tab.pageHost?.let { h -> if (isYouTube(h)) { view.evalJs(Scripts.YOUTUBE_SUPPORT, null); view.evalJs(Scripts153.YT_PAUSE_GUARD, null); view.evalJs(Scripts153.YT_OPEN_APP_HIDE, null) } }
         if (settings.fingerprintProtection) view.evalJs(Scripts14.fingerprint(settings.shieldDisabledHosts), null)
         if (!tab.shieldOn || !settings.adBlock) return
         val host = tab.pageHost ?: return
@@ -1421,7 +1424,10 @@ class BrowserController(val activity: MainActivity) {
             if (scheme == "about" || scheme == "data" || scheme == "blob" || scheme == "javascript") return false
             // External app schemes: custom app callbacks (fb…://, twitterkit-…://, game schemes), intent:// with
             // browser_fallback_url / Play Store fallback, market:, mailto:, tel: … (also reached via a server 302).
-            val automatic = request.isRedirectCompat() || !request.hasGesture() || AuthHosts.isSignIn(view.url)
+            val userTap = !request.isRedirectCompat() && request.hasGesture()
+            // YouTube's own "open in app" jump (intent:// / vnd.youtube: without a tap) is never followed (v1.5.3).
+            if (ExternalLinks.blocksAutoAppLink(UrlUtil.host(view.url) ?: tab.pageHost, uri.toString(), userTap)) return true
+            val automatic = !userTap || AuthHosts.isSignIn(view.url)
             ExternalLinks.open(activity, uri.toString(), { view.loadUrl(it, extraHeaders()) }) {
                 if (automatic && tab.openedByApp) main.post { handedOffToApp(tab) }
             }
@@ -1432,6 +1438,8 @@ class BrowserController(val activity: MainActivity) {
         private fun onPageStarted0(view: WebView, url: String, favicon: Bitmap?) {
             if (ExternalLinks.isExternalScheme(url)) {
                 view.stopLoading()
+                // No gesture information here: on YouTube an app link reaching onPageStarted is treated as automatic.
+                if (ExternalLinks.blocksAutoAppLink(tab.pageHost, url, userTap = false)) return
                 ExternalLinks.open(activity, url, { view.loadUrl(it, extraHeaders()) }) { if (tab.openedByApp) main.post { handedOffToApp(tab) } }
                 return
             }
@@ -1514,6 +1522,7 @@ class BrowserController(val activity: MainActivity) {
             if (ExternalLinks.isExternalScheme(failed)) {
                 // A redirect to an app scheme that this WebView turned into ERR_UNKNOWN_URL_SCHEME.
                 if (view.canGoBack()) view.goBack() else view.stopLoading()
+                if (ExternalLinks.blocksAutoAppLink(UrlUtil.host(view.url) ?: tab.pageHost, failed, userTap = false)) return
                 ExternalLinks.open(activity, failed, { view.loadUrl(it, extraHeaders()) }) { if (tab.openedByApp) main.post { handedOffToApp(tab) } }
                 return
             }
