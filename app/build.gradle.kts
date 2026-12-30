@@ -31,8 +31,8 @@ android {
         applicationId = "com.nymbrows.browser"
         minSdk = 23
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.5.3"
+        versionCode = 15
+        versionName = "1.5.4"
         vectorDrawables { useSupportLibrary = true }
         resourceConfigurations += listOf("en")
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }

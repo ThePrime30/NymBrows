@@ -79,6 +79,10 @@ object UserAgents {
     fun profileFor(url: String?, desktop: Boolean, clientHints: Boolean = true): Profile = when {
         desktop -> Profile.DESKTOP
         !clientHints && !AuthHosts.isGoogleSignIn(url) -> Profile.NATIVE
+        // 1.5.4 (versionCode 15): Google's own sites get the engine's real WebView UA and Client Hints, as a
+        // stock WebView sends them. A "Google Chrome" identity from an engine that is not Chrome made Google
+        // Search answer with its "unusual traffic" reCAPTCHA again and again (versionCode 14).
+        AuthHosts.isGoogle(url) -> Profile.NATIVE
         // v1.5.3: every page gets a clean Chrome Mobile UA (no "; wv", no "Version/4.0") with matching Chrome
         // Client Hints and the WebView's real Chrome major version, so sites such as YouTube see a normal
         // browser instead of an in-app WebView (which got "Open app" prompts).

@@ -406,13 +406,25 @@ class BrowserController(val activity: MainActivity) {
         wv.loadUrl(url, extraHeaders())
     }
 
+    /**
+     * Back / forward (1.5.4, versionCode 15): the history entry's UA profile is applied before the WebView
+     * navigates, so its document request already carries the UA its later requests will carry (Google's
+     * sites and other sites use different profiles; a mismatch between them looks like automation).
+     */
+    private fun preApplyUa(tab: BrowserTab, wv: WebView, step: Int) {
+        runCatching {
+            val l = wv.copyBackForwardList()
+            l.getItemAtIndex(l.currentIndex + step)?.url?.takeIf { it.startsWith("http") }?.let { applyUaFor(tab, it) }
+        }.onFailure { CrashLog.caught("preApplyUa", it) }
+    }
+
     private fun extraHeaders(): Map<String, String> =
         if (settings.doNotTrack) mapOf("DNT" to "1", "Sec-GPC" to "1") else emptyMap()
 
     fun goBack(): Boolean {
         val t = current ?: return false
         val wv = t.webView
-        if (!t.showHome && wv != null && wv.canGoBack()) { wv.goBack(); return true }
+        if (!t.showHome && wv != null && wv.canGoBack()) { preApplyUa(t, wv, -1); wv.goBack(); return true }
         if (!t.showHome && t.parentId == null) { t.showHome = true; t.homeViaBack = true; t.title = "New tab"; return true }
         // Home opened with the Home button: Back returns to the page.
         if (t.showHome && !t.homeViaBack && wv != null && t.url != null) { t.showHome = false; t.title = wv.title ?: t.title; return true }
@@ -423,7 +435,7 @@ class BrowserController(val activity: MainActivity) {
     fun goForward() {
         val t = current ?: return
         if (t.showHome && t.webView != null && t.url != null) { t.showHome = false; return }
-        t.webView?.takeIf { it.canGoForward() }?.goForward()
+        t.webView?.takeIf { it.canGoForward() }?.let { preApplyUa(t, it, 1); it.goForward() }
     }
 
     fun reload() {
@@ -567,14 +579,18 @@ class BrowserController(val activity: MainActivity) {
         runCatching {
             // Every injected script is wrapped in a guard so it never runs on sign-in pages (Google, X, Facebook, Apple…).
             val g = AuthHosts::guard
-            if (settings.doNotTrack) add(g(Scripts.DNT), setOf("*"))
-            add(g(Scripts153.VIDEO_WATCH), setOf("*"))
+            // Scripts that patch browser APIs (navigator, fetch / XHR, history, window.open, canvas / WebGL /
+            // audio) never run on Google's sites (1.5.4, versionCode 15): Google Search's bot check reads
+            // patched APIs as automation and answers with its "unusual traffic" reCAPTCHA.
+            val gp = AuthHosts::guardNoGoogle
+            if (settings.doNotTrack) add(gp(Scripts.DNT), setOf("*"))
+            add(gp(Scripts153.VIDEO_WATCH), setOf("*"))
             // Pure black websites: blacken pass at document end (top frame; per-site exceptions skipped).
             if (settings.pureBlackWeb && settings.javaScript) add(g(Scripts14.pureBlackAtDocEnd(settings.pureBlackExceptions)), setOf("*"))
             // Never on YouTube: a spoofed GPU / CPU / plugin list there disagrees with the real browser and
             // YouTube's player checks can then stop playback.
             if (settings.fingerprintProtection)
-                add(g(Scripts14.fingerprint(fingerprintOffHosts())), setOf("*"))
+                add(gp(Scripts14.fingerprint(fingerprintOffHosts())), setOf("*"))
             add(Scripts.YOUTUBE_SUPPORT,
                 setOf("https://youtube.com", "https://*.youtube.com"))
             // Never resume a YouTube video the user paused (v1.5.3).
@@ -587,9 +603,9 @@ class BrowserController(val activity: MainActivity) {
             // (YouTubeAds). Nothing on the network is blocked there and the player is never sped up or seeked.
             if (settings.adBlock && settings.aggressiveBlocking && ytShieldOn())
                 add(YouTubeAds.SCRIPTLET, YT_AD_ORIGINS)
-            if (settings.adBlock && settings.aggressiveBlocking) add(g(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*"))
+            if (settings.adBlock && settings.aggressiveBlocking) add(gp(Scripts.antiPopup(settings.shieldDisabledHosts)), setOf("*"))
             // Pre-roll video-ad skipping runs with plain ad blocking (v1.5.3 fixes); per-site off list inside.
-            if (settings.adBlock) add(g(videoAdSkipScript()), setOf("*"))
+            if (settings.adBlock) add(gp(videoAdSkipScript()), setOf("*"))
         }
     }
 
@@ -601,6 +617,8 @@ class BrowserController(val activity: MainActivity) {
     private fun injectEarlyFallback(view: WebView, tab: BrowserTab) {
         if (docStartSupported) return
         if (!settings.javaScript || AuthHosts.isTrusted(tab.pageUrl)) return
+        // Google's sites: no API-patching scripts (1.5.4, versionCode 15), see installScripts.
+        if (AuthHosts.isGoogle(tab.pageUrl ?: view.url)) return
         if (settings.doNotTrack) view.evalJs(Scripts.DNT, null)
         view.evalJs(Scripts153.VIDEO_WATCH, null)
         tab.pageHost?.let { h -> if (isYouTube(h)) { view.evalJs(Scripts.YOUTUBE_SUPPORT, null); view.evalJs(Scripts153.YT_PAUSE_GUARD, null); view.evalJs(Scripts153.YT_OPEN_APP_HIDE, null) } }
@@ -1389,7 +1407,11 @@ class BrowserController(val activity: MainActivity) {
             if (tab.pageHost?.let { isYouTube(it) } == true || YT_REQUEST_HOST.containsMatchIn(url)) return null
             // Trusted sites (sign-in, GitHub, captcha / bot-check providers): nothing is blocked on their pages,
             // and requests to them are never blocked anywhere.
-            if (tab.shieldOn && !AuthHosts.isTrusted(tab.pageUrl) && !AuthHosts.isTrusted(url)) {
+            // Google's sites (1.5.4, versionCode 15): nothing is blocked on their pages, as in a stock WebView
+            // (their bot check needs its own gen_204 / csi / xjs / log requests). reCAPTCHA is never blocked
+            // anywhere (trusted, see AuthHosts).
+            val googleOk = AuthHosts.isGoogle(tab.pageUrl)
+            if (tab.shieldOn && !googleOk && !AuthHosts.isTrusted(tab.pageUrl) && !AuthHosts.isTrusted(url)) {
                 // v1.5.3: pre-roll video-ad requests (VAST / VMAP tags, IMA ad requests, video ad servers); the IMA SDK
                 // loader itself stays, so players that need it get "no ad" and start the video.
                 if (settings.adBlock && tab.pageHost?.let { !isYouTube(it) && settings.isVideoAdSkipOn(it) } == true &&

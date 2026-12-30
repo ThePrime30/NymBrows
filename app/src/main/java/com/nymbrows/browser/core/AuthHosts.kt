@@ -97,7 +97,7 @@ object AuthHosts {
         "twitter.com" to Regex("^/(i/flow/login|login|i/oauth2|oauth|account/)"),
         "facebook.com" to Regex("^/(login|checkpoint|recover|dialog/oauth|v\\d+(\\.\\d+)?/dialog/oauth|two_step_verification|auth_platform)"),
         "instagram.com" to Regex("^/(accounts/(login|emailsignup|password|onetap|two_factor)|challenge|oauth)"),
-        "google.com" to Regex("^/recaptcha/"),
+        "google.com" to Regex("^/(recaptcha|sorry)/"),
         "gstatic.com" to Regex("^/recaptcha/"),
     )
 
@@ -115,9 +115,36 @@ object AuthHosts {
         "if(/(^|\\.)(x\\.com|twitter\\.com)$/.test(h)&&/^\\/(i\\/flow\\/|login|i\\/oauth2|oauth|account\\/)/.test(p))return true;" +
         "if(/(^|\\.)facebook\\.com$/.test(h)&&/^\\/(login|checkpoint|recover|dialog\\/oauth|v\\d+(\\.\\d+)?\\/dialog\\/oauth|two_step_verification|auth_platform)/.test(p))return true;" +
         "if(/(^|\\.)instagram\\.com$/.test(h)&&/^\\/(accounts\\/(login|emailsignup|password|onetap|two_factor)|challenge|oauth)/.test(p))return true;" +
-        "if(/(^|\\.)(google\\.com|gstatic\\.com)$/.test(h)&&/^\\/recaptcha\\//.test(p))return true;" +
+        "if(/(^|\\.)google\\.com$/.test(h)&&/^\\/(recaptcha|sorry)\\//.test(p))return true;" +
+        "if(/(^|\\.)gstatic\\.com$/.test(h)&&/^\\/recaptcha\\//.test(p))return true;" +
         "return false;}catch(e){return false;}})()"
 
     /** Wraps an injected script so it skips sign-in pages and trusted sites. */
     fun guard(script: String): String = "if(!$JS_SKIP&&!$JS_TRUSTED){\n$script\n}"
+
+    // ---------------------------------------------------------------- Google (1.5.4, versionCode 15)
+    /**
+     * Google's own sites (google.com, google.co.uk, google.com.bd, www., consent., news. …). Since 1.5.3
+     * (versionCode 14, the first public build with it) every page got a spoofed "Google Chrome" identity and
+     * the page-hooking scripts; Google Search's bot check saw a Chrome UA / Sec-CH-UA brands from an engine
+     * that is not Chrome plus patched browser APIs and answered with the "unusual traffic" reCAPTCHA.
+     * On these hosts NymBrows now behaves like a stock Android WebView: native UA and Client Hints, no
+     * prototype-patching scripts, no request blocking. Google sign-in (accounts.google.*) keeps its own policy.
+     */
+    private val GOOGLE_HOST = Regex("^([a-z0-9-]+\\.)*google\\.(com|[a-z]{2}|co\\.[a-z]{2}|com\\.[a-z]{2})$")
+
+    /** Pure check (unit-tested): a Google host by name (sign-in hosts included). */
+    fun isGoogleHost(host: String?): Boolean = host?.lowercase()?.let { GOOGLE_HOST.matches(it) } ?: false
+
+    /** Pure check (unit-tested): a page on Google's own sites that is not Google sign-in. */
+    fun isGoogle(url: String?): Boolean = isGoogleHost(hostOf(url)) && !isGoogleSignIn(url)
+
+    /** Page side of [isGoogleHost]. */
+    const val JS_GOOGLE = "(function(){try{return /(^|\\.)google\\.(com|[a-z]{2}|co\\.[a-z]{2}|com\\.[a-z]{2})$/.test(location.hostname.toLowerCase());}catch(e){return false;}})()"
+
+    /**
+     * Guard for scripts that patch browser APIs (fingerprint noise, fetch / XHR / history / window.open
+     * hooks, navigator overrides): like [guard], and they never run on Google's sites either.
+     */
+    fun guardNoGoogle(script: String): String = "if(!$JS_SKIP&&!$JS_TRUSTED&&!$JS_GOOGLE){\n$script\n}"
 }

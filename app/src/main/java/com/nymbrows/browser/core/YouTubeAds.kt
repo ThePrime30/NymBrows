@@ -118,6 +118,8 @@ object YouTubeAds {
     /** Document-start scriptlet for youtube.com / youtube-nocookie.com frames (see the object comment). */
     val SCRIPTLET: String = """
         (function(){try{
+          // YouTube frames only (1.5.4): never hooks JSON / fetch / XHR anywhere else, whoever injects it.
+          if(!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(String(location.hostname).toLowerCase()))return;
           if(window.__nymYTA)return;window.__nymYTA=1;
           $PRUNE_CORE
           var P=NymYTPrune;

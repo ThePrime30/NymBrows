@@ -2,6 +2,19 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
+## [1.5.4] - 2026-12-30 (versionCode 15; replaces versionCode 14) - Google Search
+### Fixed
+- Google Search no longer keeps showing "Our systems have detected unusual traffic… I'm not a robot". Since
+  1.5.3 every page was sent a "Google Chrome" identity (Chrome Mobile UA, "Google Chrome" Sec-CH-UA brands,
+  model "K") from an engine that is an Android WebView, and Google's pages also got NymBrows' API-patching
+  scripts (canvas / WebGL / audio fingerprint noise, navigator overrides, fetch / XHR / history / window.open
+  hooks). Google's bot check read that as automation. On Google's own sites (google.com and its country
+  domains, consent, news …) NymBrows now behaves like a stock WebView: the engine's real UA and Client Hints,
+  no API-patching scripts, and no request blocking on their pages. Google's "unusual traffic" page itself and
+  reCAPTCHA are trusted (nothing injected or blocked). Back / forward apply the right identity before the page
+  is requested. Google sign-in, YouTube's identity, the sticky player keeper and YouTube ad pruning are
+  unchanged; the YouTube ad scriptlet now also checks that it runs on YouTube before it hooks anything.
+
 ## [1.5.3] - 2026-12-29 (versionCode 14; replaces versionCode 13) - WebView compatibility
 ### Fixed (versionCode 14)
 - YouTube player no longer disappears when you scroll a watch page: m.youtube.com pins its player at the top only

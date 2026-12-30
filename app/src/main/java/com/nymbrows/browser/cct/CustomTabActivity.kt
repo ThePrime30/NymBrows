@@ -281,6 +281,7 @@ class CustomTabActivity : ComponentActivity() {
             if (request.isForMainFrame || !u.startsWith("http")) return null
             val page = pageUrl
             if (AuthHosts.isTrusted(page) || AuthHosts.isTrusted(u)) return null // never touch sign-in / trusted sites
+            if (AuthHosts.isGoogle(page)) return null // Google: as a stock WebView (1.5.4)
             val s = app.settings
             val host = UrlUtil.host(page)
             if (!s.isShieldOn(host)) return null
