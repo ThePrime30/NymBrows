@@ -20,7 +20,7 @@ class UserAgentPolicyTest {
 class TrustedSitesTest {
     @Test fun trusted() {
         listOf(
-            "https://github.com/login", "https://github.com/ThePrime30/NymBrows", "https://github.githubassets.com/assets/x.js",
+            "https://github.com/login", "https://github.com/llc71/NymBrows", "https://github.githubassets.com/assets/x.js",
             "https://api.github.com/user", "https://octocaptcha.com/", "https://client-api.arkoselabs.com/v2/x",
             "https://accounts.google.com/signin", "https://login.live.com/", "https://appleid.apple.com/auth",
             "https://x.com/i/flow/login", "https://www.facebook.com/login/", "https://www.instagram.com/accounts/login/",

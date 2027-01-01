@@ -352,7 +352,7 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
                 val updCtx = androidx.compose.ui.platform.LocalContext.current
                 val checkingUpdates by com.nymbrows.browser.updater.AppUpdater.checking.collectAsState()
                 var autoUpdates by remember { mutableStateOf(com.nymbrows.browser.updater.AppUpdater.isAutoCheckEnabled(updCtx)) }
-                ClickRow(if (checkingUpdates) "Checking for updates…" else "Check for updates", "Latest release on GitHub (ThePrime30/NymBrows)") {
+                ClickRow(if (checkingUpdates) "Checking for updates…" else "Check for updates", "Latest release on GitHub (llc71/NymBrows)") {
                     com.nymbrows.browser.updater.AppUpdater.checkNow(updCtx)
                 }
                 SwitchRow("Auto-check for updates", "Once a day when NymBrows starts, only when online", autoUpdates) {
