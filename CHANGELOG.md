@@ -2,6 +2,21 @@
 
 All notable changes to NymBrows. Versions follow `MAJOR.MINOR.PATCH`; tags are `vX.Y.Z`.
 
+## [1.5.5] - 2027-01-01 (versionCode 16; replaces versionCode 15) - Glass crash fix
+### Fixed
+- The app no longer closes by itself when a web page is open (or after browsing a while) with Settings › Glass
+  style set to "Light frost" or "Frosted" (reported on a Redmi 15C, HyperOS / Android 16, MediaTek / Mali GPU).
+  The live WebView was the source of the Haze backdrop blur: every frame its GPU draw functor was recorded a
+  second time into an off-screen layer and blurred with RenderEffect, which crashed the render thread (a native
+  crash, no Java exception) on some GPUs. A web page is now never a blur source. On web pages the toolbars,
+  media pills and sheets use the tinted glass (the same look as when blur is paused while scrolling); real blur
+  stays on the home page. "Clear" is unchanged. The page host is outside the blur layer, so switching between
+  the home page and a web page never moves, resizes or re-attaches the page.
+### Added
+- Settings › About › View crash log: shows the saved crash log (uncaught Java exceptions, plus Android's record of
+  native crashes and WebView renderer exits on Android 11+) with Share and Clear. It stays in the app's private
+  storage; nothing is sent unless you share it.
+
 ## [1.5.4] - 2026-12-30 (versionCode 15; replaces versionCode 14) - Google Search
 ### Fixed
 - Google Search no longer keeps showing "Our systems have detected unusual traffic… I'm not a robot". Since

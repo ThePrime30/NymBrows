@@ -358,8 +358,38 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
                 SwitchRow("Auto-check for updates", "Once a day when NymBrows starts, only when online", autoUpdates) {
                     autoUpdates = it; com.nymbrows.browser.updater.AppUpdater.setAutoCheckEnabled(updCtx, it)
                 }
+                var crashLogText by remember { mutableStateOf<String?>(null) }
+                ClickRow("View crash log", "Saved only on this phone. Nothing is sent unless you share it") {
+                    crashLogText = com.nymbrows.browser.core.CrashLog.shareText()
+                }
                 ClickRow("Share crash log", "Error details for the developer (no browsing data)") {
                     c.activity.shareCrashLog(com.nymbrows.browser.core.CrashLog.shareText())
+                }
+                crashLogText?.let { log ->
+                    AlertDialog(
+                        onDismissRequest = { crashLogText = null },
+                        title = { Text("Crash log") },
+                        text = {
+                            Box(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                                androidx.compose.foundation.text.selection.SelectionContainer {
+                                    Text(log, fontSize = 11.sp, lineHeight = 14.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { c.activity.shareCrashLog(log); crashLogText = null }) { Text("Share") }
+                        },
+                        dismissButton = {
+                            Row {
+                                TextButton(onClick = {
+                                    com.nymbrows.browser.core.CrashLog.clearAll()
+                                    crashLogText = null
+                                    android.widget.Toast.makeText(updCtx, "Crash log cleared", android.widget.Toast.LENGTH_SHORT).show()
+                                }) { Text("Clear") }
+                                TextButton(onClick = { crashLogText = null }) { Text("Close") }
+                            }
+                        },
+                    )
                 }
                 var compat by remember { mutableStateOf(com.nymbrows.browser.core.WebCompat.enabled) }
                 SwitchRow("WebView compatibility mode",
@@ -371,6 +401,11 @@ fun SettingsScreen(c: BrowserController, app: NymApp, onBack: () -> Unit) {
                     android.widget.Toast.makeText(updCtx, "Restart NymBrows to apply", android.widget.Toast.LENGTH_SHORT).show()
                 }
                 Spacer(Modifier.height(8.dp))
+                Text("What's new in 1.5.5", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                Text("Fixed: the app could close by itself on web pages with Glass style set to Light frost or Frosted (some MediaTek / Mali phones). " +
+                    "On web pages the bars now use tinted glass; real blur stays on the home page · View crash log (Settings › About).",
+                    fontSize = 12.sp, color = cs.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
                 Text("What's new in 1.5.1", fontWeight = FontWeight.Medium, fontSize = 13.sp)
                 Text("Built-in update checker (Settings › About) with signature-verified installs · now open source under GPL-3.0.",
                     fontSize = 12.sp, color = cs.onSurfaceVariant)

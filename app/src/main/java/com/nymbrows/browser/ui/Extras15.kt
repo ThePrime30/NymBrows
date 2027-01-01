@@ -247,7 +247,7 @@ fun DisplaySettings(c: BrowserController, s: Settings) {
     Text("Supported by this screen: ${rates.joinToString(" · ") { "$it Hz" }.ifBlank { "unknown" }}. The screen can only run modes it supports; some phones also cap apps below their top rate (battery saver, OEM limits).",
         fontSize = 12.sp, color = cs.onSurfaceVariant)
     SwitchRow("Show FPS", "Small frame-rate counter in the corner, to check smoothness", s.showFps) { s.showFps = it }
-    SwitchRow("Pause blur while scrolling", "Bars switch to a tint while a page scrolls (helps slow GPUs)", s.pauseBlurOnScroll) { s.pauseBlurOnScroll = it; c.applyScrollSettingsAll() }
+    SwitchRow("Pause blur while scrolling", "Bars switch to a tint while the home page scrolls. On web pages bars always use the tint, for stability", s.pauseBlurOnScroll) { s.pauseBlurOnScroll = it; c.applyScrollSettingsAll() }
 
     if (custom) {
         var text by remember { mutableStateOf(customVal?.toString() ?: "") }

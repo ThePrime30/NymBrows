@@ -142,16 +142,28 @@ fun BrowserApp(c: BrowserController, app: NymApp) {
     val anyPanel = editing || showTabs || showMenu || showShield || showTranslate || c.qualitySheetPlaylist != null || c.downloadOffer != null || c.findActive || c.selectionTr != null
     var blurHold by remember { mutableStateOf(false) }
     LaunchedEffect(anyPanel) { if (anyPanel) blurHold = true else { delay(450); blurHold = false } }
-    val blurSource = blurSupported && (LocalGlass.current.style != GlassStyle.CLEAR || anyPanel || blurHold)
+    // v1.5.5 (crash fix): a live WebView is never a Haze blur source. Capturing the WebView's GPU draw
+    // functor into a second RenderNode every frame for the RenderEffect blur crashed the app (native
+    // RenderThread / GPU crash, no Java exception) on some GPUs (MediaTek / Mali, HyperOS, Android 16)
+    // with Light frost / Frosted. Real blur now only samples the home page (plain Compose content); while
+    // a web page is in the tab, bars and sheets use the tinted glass (the same look as "blur paused").
+    val webShown = tab != null && !tab.showHome
+    val blurSource = blurSupported && !webShown && (LocalGlass.current.style != GlassStyle.CLEAR || anyPanel || blurHold)
+    val webShownState = rememberUpdatedState(webShown)
+    val blurPaused = remember(c) { derivedStateOf { c.scrolling.value || webShownState.value } }
+    LaunchedEffect(blurSource) { com.nymbrows.browser.core.Breadcrumbs.add("glass: blur source ${if (blurSource) "home" else "off"}") }
 
     // Root background follows the page so no app-coloured band can ever show around it.
-    CompositionLocalProvider(LocalBlurPaused provides c.scrolling) {
+    CompositionLocalProvider(LocalBlurPaused provides blurPaused) {
     Box(Modifier.fillMaxSize().background(if (onPage && pageBottom != null) Color(pageBottom) else cs.background)) {
-        // ---------------- page content (blur source)
-        Box(Modifier.fillMaxSize().then(if (blurSource) Modifier.haze(haze) else Modifier)) {
+        // ---------------- page content. The WebView host is outside the blur source and its modifier
+        // never changes, so switching the blur never moves, resizes or re-attaches the page.
+        Box(Modifier.fillMaxSize()) {
             PageLayer(c, top, hideStatus, editing)
             if (tab == null || tab.showHome) {
-                HomePage(c, app, onSearchClick = { editing = true }, bottomInset = if (top) 80.dp else 84.dp, topPad = if (top) PieceSize + 12.dp else 0.dp)
+                Box(Modifier.fillMaxSize().then(if (blurSource) Modifier.haze(haze) else Modifier)) {
+                    HomePage(c, app, onSearchClick = { editing = true }, bottomInset = if (top) 80.dp else 84.dp, topPad = if (top) PieceSize + 12.dp else 0.dp)
+                }
             }
         }
 

@@ -231,6 +231,9 @@ object CrashLog {
 
     fun clearReport() { dir?.let { File(it, "last_crash.txt").delete() } }
 
+    /** Settings › About › View crash log › Clear: removes the saved crash report and the handled-error log. */
+    fun clearAll() { dir?.let { d -> listOf("last_crash.txt", "caught.txt", "nymbrows-crash-log.txt").forEach { File(d, it).delete() } } }
+
     /** Breadcrumb lines, each shortened so 60 of them stay compact. */
     fun crumbsText(lines: List<String>): String = lines.takeLast(Breadcrumbs.SLOTS).joinToString("\n") { it.take(120) } + "\n"
 
